@@ -8,7 +8,7 @@ public sealed class HighwayChapter2Feedback : MonoBehaviour
     public GameObject explosionPrefab, dustPrefab;
     public Material woodMaterial, missileMaterial;
     private sealed class Effect { public GameObject root; public ParticleSystem[] particles; public float until; }
-    private sealed class Wreck { public GameObject root; public string key; public Vector3 origin, side, forward, scale; public Quaternion rotation; public float started; }
+    private sealed class Wreck { public GameObject root; public string key; public Vector3 origin, side, forward, scale; public Quaternion rotation; public float started, groundY; public bool heavy; public Bounds hull; }
     private readonly List<Effect> explosions = new(), dust = new();
     private readonly List<Wreck> flying = new();
     private readonly Dictionary<string, Stack<GameObject>> wreckPool = new();
@@ -106,7 +106,13 @@ public sealed class HighwayChapter2Feedback : MonoBehaviour
 
     public void DestroyVehicle(HighwayVehicleEnemy vehicle, Vector3 routeForward)
     {
-        Play(explosions, vehicle.transform.position + Vector3.up, 1.3f);
+        // A wreck only looks and sounds explosive when the fuel actually detonates.
+        if(HighwayChapter2Rules.HasFuelExplosion(vehicle.kind))
+        {
+            Play(explosions, vehicle.transform.position + Vector3.up, 1.3f);
+            GameAudioService.PlayAt(GameSound.Explosion, vehicle.transform.position);
+        }
+        else Dust(vehicle.transform.position + Vector3.up * .35f);
         if (vehicle.body == null) return;
         // Sedan combat stats can have several silhouettes; never rent another model's wreck.
         string key = vehicle.kind + ":" + (vehicle.body.childCount > 0 ? vehicle.body.GetChild(0).name : vehicle.body.name);
@@ -120,10 +126,29 @@ public sealed class HighwayChapter2Feedback : MonoBehaviour
         root.transform.SetPositionAndRotation(vehicle.body.position, vehicle.body.rotation);
         root.transform.localScale = vehicle.body.lossyScale;
         root.SetActive(true);
-        flying.Add(new Wreck { root = root, key = key, origin = root.transform.position,
+        var wreck = new Wreck { root = root, key = key, origin = root.transform.position,
             rotation = root.transform.rotation, side = Vector3.Cross(Vector3.up, routeForward) * (vehicle.Lane < 0 ? -1 : 1),
-            forward = routeForward, started = elapsed, scale = root.transform.localScale });
-        GameAudioService.PlayAt(GameSound.Explosion, vehicle.transform.position);
+            forward = routeForward, started = elapsed, scale = root.transform.localScale,
+            heavy = vehicle.Boss || vehicle.HalfLength >= 4.5f };
+        if (wreck.heavy)
+        {
+            foreach (var rb in root.GetComponentsInChildren<Rigidbody>(true)) rb.isKinematic = true;
+            wreck.hull = HighwayChapter2Revision.LocalVisualBounds(root.transform, root.transform);
+            wreck.groundY = HullBottom(root.transform, wreck.hull);
+            var chapter = HighwayChapter2Controller.For(player);
+            if (chapter && chapter.Route)
+                wreck.groundY = Mathf.Max(wreck.groundY, chapter.Route.Point(vehicle.Distance, chapter.Route.OnBypass).y + .125f);
+        }
+        flying.Add(wreck);
+    }
+
+    static float HullBottom(Transform body, Bounds hull)
+    {
+        var extent = hull.extents;
+        return body.TransformPoint(hull.center).y
+            - Mathf.Abs(body.TransformVector(Vector3.right * extent.x).y)
+            - Mathf.Abs(body.TransformVector(Vector3.up * extent.y).y)
+            - Mathf.Abs(body.TransformVector(Vector3.forward * extent.z).y);
     }
 
     private void Update()
@@ -158,7 +183,19 @@ public sealed class HighwayChapter2Feedback : MonoBehaviour
         for (int i = flying.Count - 1; i >= 0; i--)
         {
             var wreck = flying[i]; float t = elapsed - wreck.started;
-            if (t >= life) { Return(wreck); flying.RemoveAt(i); continue; }
+            float duration = wreck.heavy ? .85f : life;
+            if (t >= duration) { Return(wreck); flying.RemoveAt(i); continue; }
+            if (wreck.heavy)
+            {
+                var body = wreck.root.transform;
+                float u = t / duration;
+                float rock = Mathf.Sin(u * Mathf.PI * 2) * (1f - u);
+                body.rotation = wreck.rotation * Quaternion.Euler(5f * rock, 7f * rock, -4f * rock);
+                body.localScale = wreck.scale * (1f - Mathf.SmoothStep(0, 1, Mathf.InverseLerp(.45f, duration, t)));
+                body.position = wreck.origin + wreck.side * (.24f * u);
+                body.position += Vector3.up * (wreck.groundY - HullBottom(body, wreck.hull));
+                continue;
+            }
             // Sideways/up/north only. Debris can never launch toward the approaching player.
             wreck.root.transform.position = wreck.origin + wreck.side * (HighwayChapter2Data.Value("debrisSideSpeed") * t)
                 + Vector3.up * (HighwayChapter2Data.Value("debrisUpSpeed") * t) + wreck.forward * t;

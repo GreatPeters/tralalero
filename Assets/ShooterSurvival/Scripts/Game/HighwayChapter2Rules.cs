@@ -5,7 +5,7 @@ using UnityEngine;
 
 public enum HighwayVehicleKind { Sedan, Taxi, OneTon, Box, Tanker, Bus, Police, Tow, Accident }
 public enum HighwayVehicleRoute { Common, Jam, Open }
-public enum HighwayUniqueBonus { ChainMissile, GoldenShield, Shatter, CoinMagnet }
+public enum HighwayUniqueBonus { ChainMissile, GoldenShield, Shatter, CoinMagnet, LargerMissile, Lifesteal }
 public enum HighwayPrimaryHazard { None, Accident, Swarm, Log, Deer, Hole, Work }
 
 // Required workbook values: no hidden runtime balance fallback for chapter2.
@@ -16,7 +16,7 @@ public static class HighwayChapter2Data
     {
         if (!Names.TryGetValue(key, out string name)) Names.Add(key, name = "hwy2_" + key);
         if (!EnvironmentVariableTables.TryGetFloat(name, out float value) || float.IsNaN(value) || float.IsInfinity(value))
-            throw new InvalidDataException("Data.xlsx 환경 변수 missing/invalid: " + name);
+            throw new InvalidDataException("MasterBalance.xlsx 환경 변수 missing/invalid: " + name);
         return value;
     }
     public static int Count(string key) => Mathf.RoundToInt(Value(key));
@@ -27,6 +27,17 @@ public static class HighwayChapter2Data
 public static class HighwayChapter2Rules
 {
     public const float RollingLogPitchWobble = 4f;
+    public const float RollingLogDamageFraction = .40f;
+    public const float LogSizeBoost = 1.2f, LogSpeedBoost = 1.2f, RushPlayerBoost = 1.15f;
+    public const float TankerEscortHealthBoost = 2f;
+    public static bool IsTankerEscortSlot(float tankerStation,float tankerLane,float slotStation,float slotLane)
+        => Mathf.Abs(tankerStation-slotStation)<.5f && Mathf.Abs(Mathf.Abs(tankerLane-slotLane)-1f)<.01f;
+    public const float LeftmostApproachBoost = 1.2f;
+    public static bool IsLeftmostApproaching(float laneIndex, float authoredSpeed)
+        => authoredSpeed > 0f && Mathf.Abs(laneIndex) < .001f; // Lane indices 0/1/2 are left/centre/right of the player.
+    public static float ApproachSpeed(float laneIndex, float authoredSpeed)
+        => IsLeftmostApproaching(laneIndex,authoredSpeed) ? authoredSpeed * LeftmostApproachBoost : authoredSpeed;
+    public static bool HasFuelExplosion(HighwayVehicleKind kind) => kind == HighwayVehicleKind.Tanker;
     // Pose of the single rolling log. The model pivot sits on the log's bottom edge, so the
     // log is placed by its cylinder centre and rolled about that axis toward the player
     // (travelling -forward) at the rolling-without-slipping rate. Only a small pitch is
@@ -71,7 +82,8 @@ public static class HighwayChapter2Rules
         {
             float lane = i * laneWidth;
             bool blocked = Mathf.Abs(lane - candidateLane) < candidateHalfWidth + playerRadius;
-            foreach (var other in occupied) blocked |= Mathf.Abs(lane - other.x) < other.y + playerRadius;
+            for (int j = 0; !blocked && j < occupied.Count; j++)
+                blocked = Mathf.Abs(lane - occupied[j].x) < occupied[j].y + playerRadius;
             if (!blocked) return true;
         }
         return false;

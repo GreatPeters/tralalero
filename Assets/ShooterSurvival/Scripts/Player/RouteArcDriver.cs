@@ -59,6 +59,9 @@ namespace IndianOceanAssets.ShooterSurvival
                 if (Mathf.Abs(lane) > laneHalfWidth) return false;
                 rider = player; progress = along;
             }
+            // The previous tick rebased the player's lane frame on the arc. Keep swipes
+            // made since then instead of snapping back to the lane at entry on each tick.
+            else if (rider == player) lane = player.RouteLaneOffset;
             if (rider != player) return false;
             // A restarted run (respawn at the chapter start) must not resume a stale arc.
             Evaluate(start.position, start.eulerAngles.y, radius, turnDegrees, progress, out var current, out _);

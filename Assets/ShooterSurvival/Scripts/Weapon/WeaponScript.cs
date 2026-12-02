@@ -35,6 +35,44 @@ namespace IndianOceanAssets.ShooterSurvival
         private bool subscribedToStats;
         private Transform playerProjectileMuzzle;
         private Transform visiblePlayerMouth;
+        private readonly WeaponFireCooldown playerShotCooldown = new();
+        private float runAttackFlat, runAttackPercent;
+        public float PureAttack => GetBaseDamage() + (UpgradeStatManager.S?.GetFlatStat(UpgradeStatManager.UpgradeType.ATT) ?? 0f)
+            + runAttackFlat;
+        public float PermanentAttackPercent => UpgradeStatManager.S?.PlayerAttackPercent ?? 0f;
+
+        public float ResolvedPlayerAttack(bool includeRunBoosts)
+        {
+            float temporary = includeRunBoosts && playerScript != null
+                ? playerScript.WeaponMode.ActiveBoostPercent + (Chapter45ResponseRewards.CurrentDamageMultiplier(playerScript) - 1f) * 100f
+                : 0f;
+            return DeviceCheatSession.ResolveAttack(CombineAttack(PureAttack, PermanentAttackPercent + runAttackPercent, temporary));
+        }
+
+        public static float CombineAttack(float pure, float percent, float temporaryPercent)
+            => Mathf.Max(0, pure * (1f + (percent + temporaryPercent) / 100f));
+
+        public void AddRunAttack(float value, bool isPercent)
+        {
+            if (isPercent) runAttackPercent += value; else runAttackFlat += value;
+            damage = CombineAttack(PureAttack, PermanentAttackPercent + runAttackPercent, 0f);
+        }
+
+        public bool UsesPlayerWeaponMode => bulletKind == BulletKind.Water && playerScript != null && extraHelpBuffScript == null;
+        public float EffectiveFireRate => fireRate * (UsesPlayerWeaponMode ? playerScript.WeaponMode.FireRateMultiplier : 1f);
+        public float ProjectileRangeMultiplier => UsesPlayerWeaponMode ? playerScript.WeaponMode.RangeMultiplier : 1f;
+
+        // Firing and purchases share the same usable contiguous authored muzzle range.
+        public int ProjectileCapacity
+        {
+            get
+            {
+                if (bulletPositions == null) return 0;
+                int count = 0;
+                while (count < bulletPositions.Length && bulletPositions[count] != null) count++;
+                return count;
+            }
+        }
 
         public int TotalProjectilesSpawned { get; private set; }
         public Vector3 LastProjectileSpawnPosition { get; private set; }
@@ -95,7 +133,7 @@ namespace IndianOceanAssets.ShooterSurvival
         {
             SubscribeToStatChanges();
 
-            if (fireRate != previousFireRate)
+            if (!UsesPlayerWeaponMode && fireRate != previousFireRate)
             {
                 RestartShooting();                      // Restart shooting with the new fire rate
                 previousFireRate = fireRate;
@@ -125,6 +163,17 @@ namespace IndianOceanAssets.ShooterSurvival
 
                 //Debug.Log(isDead);
             }
+
+            if (UsesPlayerWeaponMode && CanAdvancePlayerShotClock() &&
+                playerShotCooldown.Advance(Time.fixedDeltaTime, EffectiveFireRate))
+                ShootBullet();
+        }
+
+        private bool CanAdvancePlayerShotClock()
+        {
+            return isShooting && TimeManager.isGameRunning && TimeManager.timeFactor > 0f &&
+                gameObject.activeInHierarchy && playerScript.canShoot &&
+                Chapter45Director.For(playerScript)?.IsTransferring != true;
         }
 
 
@@ -132,6 +181,12 @@ namespace IndianOceanAssets.ShooterSurvival
         private void RestartShooting()
         {
             CancelInvoke("ShootBullet");
+
+            if (UsesPlayerWeaponMode)
+            {
+                playerShotCooldown.Reset();
+                return;
+            }
 
             if (fireRate > 0)
             {
@@ -154,19 +209,17 @@ namespace IndianOceanAssets.ShooterSurvival
                 var liftOwner = playerScript != null ? playerScript : extraHelpBuffScript != null ? extraHelpBuffScript.Owner : null;
                 if (Chapter45Director.For(liftOwner)?.IsTransferring == true) return;
 
-                int count = Mathf.Min(bulletCount, bulletPositions.Length);
+                int count = Mathf.Min(bulletCount, ProjectileCapacity);
+                bool playerVolley = playerScript != null && extraHelpBuffScript == null;
+                if (playerVolley && playerScript.currentHealth <= 0f) return;
+                bool launched = false;
+                float equipmentAttack = playerVolley ? playerScript.EquipmentShotAttackMultiplier : 1f;
+                float volleyDamage = playerVolley ? ResolvedPlayerAttack(true) : damage;
                 for (int i = 0; i < count; i++)
                 {
                     Transform bulletPos = bulletPositions[i];
-                    Vector3 direction = bulletPos.up.normalized;
-                    Vector3 spawnPosition = ResolveProjectileSpawnPosition(bulletPos);
+                    if (!TryResolveProjectileAim(bulletPos, out Vector3 spawnPosition, out Vector3 direction)) continue;
                     var aimOwner = playerScript != null ? playerScript : extraHelpBuffScript != null ? extraHelpBuffScript.Owner : null;
-                    if (aimOwner != null && aimOwner.HoldoutAim != null)
-                    {
-                        if (!aimOwner.HoldoutAim.TryAim(spawnPosition, out direction)) continue;
-                    }
-                    else if (Chapter45Director.For(aimOwner) is Chapter45Director chapterAim)
-                        direction = chapterAim.AimAtRoleHeight(spawnPosition, direction);
                     parentAnimator.SetTrigger("WeaponShoot");
 
                     // 종류 지정 꺼내기 (새 API)
@@ -181,15 +234,52 @@ namespace IndianOceanAssets.ShooterSurvival
                         bullet.transform.parent = null;
                         bullet.transform.position = spawnPosition;
                         bullet.transform.rotation = BuildProjectileRotation(direction);
-                        bullet.GetComponentInChildren<BulletScript>()
-                            .SetDirection(direction, aimOwner, damage);
-                        bullet.GetComponentInChildren<BulletScript>().ProjectileKind = bulletKind;
+                        var projectile=bulletPooler.Projectile(bullet);
+                        projectile.SetDirection(direction, aimOwner,
+                                volleyDamage,
+                                playerScript != null && extraHelpBuffScript == null,
+                                ProjectileRangeMultiplier);
+                        projectile.ProjectileKind = bulletKind;
                         // Holdout uses a high quarter view; enlarge and trail shots so the player sees them.
                         ProjectileEmphasis.Apply(bullet, aimOwner != null && aimOwner.HoldoutAim != null);
+                        float growthScale = bulletKind == BulletKind.Water && playerScript != null && extraHelpBuffScript == null
+                            ? playerScript.CombatGrowth.ProjectileScale : 1f;
+                        ProjectileVisualGrowth.Apply(bullet, growthScale);
+                        ProjectileDirectHitGrowth.Apply(bullet, growthScale);
                         TotalProjectilesSpawned++; // Count a successfully initialized shot, not just a rental.
+                        launched = true;
                     }
                 }
+                if (launched && playerVolley && equipmentAttack > 1f) playerScript.SpendEquipmentShotHealth();
             }
+        }
+
+        // Query the live shot calculation, not the previous shot or the player's travel heading.
+        public bool TryGetPrimaryShotDirection(out Vector3 direction)
+        {
+            direction = transform.forward;
+            return playerScript != null && extraHelpBuffScript == null && ProjectileCapacity > 0 &&
+                TryResolveProjectileAim(bulletPositions[0], out _, out direction);
+        }
+
+        private bool TryResolveProjectileAim(Transform authoredMuzzle, out Vector3 spawnPosition, out Vector3 direction)
+        {
+            if (extraHelpBuffScript != null && extraHelpBuffScript.helpType == HelpType.Boombardino)
+            {
+                // Align before reading the muzzle position, including shots between Update/LateUpdate.
+                bool hasAim = extraHelpBuffScript.TryAlignWithOwnerAim(out direction);
+                spawnPosition = ResolveProjectileSpawnPosition(authoredMuzzle);
+                return hasAim;
+            }
+
+            spawnPosition = ResolveProjectileSpawnPosition(authoredMuzzle);
+            direction = authoredMuzzle.up.normalized;
+            var aimOwner = playerScript != null ? playerScript : extraHelpBuffScript != null ? extraHelpBuffScript.Owner : null;
+            if (aimOwner != null && aimOwner.HasStationaryAim)
+                return aimOwner.TryStationaryAim(spawnPosition, out direction);
+            if (Chapter45Director.For(aimOwner) is Chapter45Director chapterAim)
+                direction = chapterAim.AimAtRoleHeight(spawnPosition, direction);
+            return true;
         }
 
         private Vector3 ResolveProjectileSpawnPosition(Transform authoredMuzzle)
@@ -268,6 +358,7 @@ namespace IndianOceanAssets.ShooterSurvival
         //스탯 초기화
         public void ResetStatBonus()
         {
+            runAttackFlat = runAttackPercent = 0f;
             // 스탯 원복
             damage = GetBaseDamage();
             fireRate = GetBaseFireRate();
@@ -279,7 +370,9 @@ namespace IndianOceanAssets.ShooterSurvival
         {
             if (UpgradeStatManager.S == null) return;
 
-            damage = UpgradeStatManager.S.ApplyToBase(UpgradeStatManager.UpgradeType.ATT, GetBaseDamage());
+            damage = playerScript != null && extraHelpBuffScript == null
+                ? CombineAttack(PureAttack, PermanentAttackPercent + runAttackPercent, 0f)
+                : UpgradeStatManager.S.ApplyToBase(UpgradeStatManager.UpgradeType.ATT, GetBaseDamage());
             fireRate = UpgradeStatManager.S.ApplyToBase(
                 UpgradeStatManager.UpgradeType.ATT_SPEED,
                 GetBaseFireRate());
@@ -301,7 +394,8 @@ namespace IndianOceanAssets.ShooterSurvival
             float percentBonus = UpgradeStatManager.S != null
                 ? UpgradeStatManager.S.GetPercentStat(UpgradeStatManager.UpgradeType.ATT)
                 : 0f;
-            float finalDamage = originalDamage * (1f + percentBonus / 100f) + flatBonus;
+            float finalDamage = playerScript != null && extraHelpBuffScript == null
+                ? ResolvedPlayerAttack(false) : originalDamage * (1f + percentBonus / 100f) + flatBonus;
 
             Debug.Log(
                 $"[DamageDebug:{context}] weapon={name}, source={(usesEnvironmentOverride ? "EnvOverride" : "WeaponSO")}, " +

@@ -13,6 +13,7 @@ namespace IndianOceanAssets.ShooterSurvival
         readonly string[] colorProperties;
         readonly float obstructedOpacity;
         public float Opacity { get; private set; } = 1f;
+        public bool Settled(bool obstructing) => Opacity == (obstructing ? obstructedOpacity : 1f);
 
         public TemporarySceneryFade(Renderer target,float minimumOpacity=.4f)
         {

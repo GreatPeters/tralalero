@@ -42,13 +42,14 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
     public float TollChoiceStation => S("tollAt") - 2f;
     public static float AddedBonusStation(int row) => row == 0 ? 850f : 1494f;
     public const float BonusPadHalfSpacing = 2.45f, BonusChoiceDeadZone = .85f;
+    private const float BonusPadWidth = 2.55f, BonusPickupMargin = .35f;
     public static HighwayChapter2Controller Active { get; private set; }
     public HighwayRoute Route { get; private set; }
     public HighwayExcavatorEncounter Excavator { get; private set; }
     public HighwayChapter2Revision Revision { get; private set; }
     public PlayerScript Player { get; private set; }
     public IReadOnlyList<HighwayVehicleEnemy> Vehicles => vehicles;
-    public IReadOnlyList<HighwayVehicleEnemy> ActiveVehicles => moving;
+    public IReadOnlyList<HighwayVehicleEnemy> ActiveVehicles => activeVehicles;
     public int RoadChoice { get; private set; } = -1;
     public int ExitChoice { get; private set; } = -1;
     public HighwayUniqueBonus LeftBonus { get; private set; }
@@ -73,12 +74,62 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
     private readonly HashSet<int> clearedAccidents = new();
     private readonly HashSet<HighwayVehicleEnemy> nearMissed = new();
     private readonly List<HighwayVehicleEnemy> moving = new();
+    private readonly List<HighwayVehicleEnemy> activeVehicles=new();
+    private readonly Dictionary<HighwayVehicleEnemy,int> authoredOrder=new();
+    private readonly List<(float distance,int order,HighwayVehicleEnemy vehicle)> shotTargets=new();
+    private void BindVehicles(bool reset)
+    {
+        vehicles=GetComponentsInChildren<HighwayVehicleEnemy>(true);
+        authoredOrder.Clear(); activeVehicles.Clear();
+        for(int i=0;i<vehicles.Length;i++)
+        {
+            var car=vehicles[i];
+            authoredOrder.Add(car,i);
+            car.Defeated=OnVehicleDefeated; car.ProjectileHit=OnProjectileHit;
+            car.MembershipChanged=VehicleMembershipChanged;
+            if(reset)car.ResetForRun();
+            if(car.Active && !car.Dead)activeVehicles.Add(car);
+        }
+    }
+    private void VehicleMembershipChanged(HighwayVehicleEnemy car)
+    {
+        if(!car.Active){activeVehicles.Remove(car);return;}
+        // Preserve the authored tie order for damage and clearance snapshots.
+        int order=authoredOrder[car], index=activeVehicles.Count;
+        while(index>0 && authoredOrder[activeVehicles[index-1]]>order)index--;
+        activeVehicles.Insert(index,car);
+    }
+    internal void RestoreTrafficMembership()
+    {
+        activeVehicles.Clear();
+        foreach(var car in vehicles)if(car.Active && !car.Dead)activeVehicles.Add(car);
+    }
+    private readonly Dictionary<int,List<HighwayVehicleEnemy>> trafficSections=new();
+    private readonly Dictionary<Vector2Int,List<HighwayVehicleEnemy>> trafficCells=new();
+    private readonly List<List<HighwayVehicleEnemy>> usedSections=new();
+    private float largestFootprint, longestHalfLength;
+    private static int TrafficSection(float distance)=>Mathf.FloorToInt(distance/24f);
+    private static Vector2Int TrafficCell(Vector3 p)=>new(TrafficSection(p.x),TrafficSection(p.z));
+    private void IndexVehicle(HighwayVehicleEnemy car)
+    {
+        AddToIndex(trafficSections,TrafficSection(car.Distance),car);
+        AddToIndex(trafficCells,TrafficCell(car.transform.position),car);
+        largestFootprint=Mathf.Max(largestFootprint,car.footprint.magnitude);
+        longestHalfLength=Mathf.Max(longestHalfLength,car.HalfLength);
+    }
+    private void AddToIndex<TKey>(Dictionary<TKey,List<HighwayVehicleEnemy>> index,TKey key,HighwayVehicleEnemy car)
+    {
+        if(!index.TryGetValue(key,out var list))index.Add(key,list=new List<HighwayVehicleEnemy>());
+        if(list.Count==0)usedSections.Add(list);
+        list.Add(car);
+    }
     private readonly List<HighwayVehicleEnemy[]> trafficGroups = new();
     private readonly List<HighwayVehicleEnemy[]> activeTrafficGroups = new();
     private readonly List<HighwayVehicleEnemy[]> approachGroups = new();
     private readonly List<Vector2> occupiedTollLanes = new();
     private readonly HashSet<int> contactedTollGroups = new();
     private float passageRadius;
+    internal float TrafficPlayerRadius=>Mathf.Max(0,passageRadius-.25f);
     private float elapsed, quietUntil;
     private float fastCollisionReadyAt;
     public const float FastCollisionGraceSeconds = .85f;
@@ -98,12 +149,20 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
     private float[] oppositeDistances = Array.Empty<float>();
     private bool[] oppositeHeld = Array.Empty<bool>();
     private int[] oppositeOrder = Array.Empty<int>();
+    private readonly List<float>[] oppositeLanes={new(),new(),new()};
+    private Comparison<int> compareOpposite;
     private readonly List<Vector3> oppositeMedianEdge = new(), oppositeOuterEdge = new();
     private Vector2[] oppositeExtents = Array.Empty<Vector2>();
     private bool workContact;
     private readonly HashSet<ExtraHelpBuffScript> logHelpers = new(), workHelpers = new();
+    private readonly Dictionary<Collider,Vector3> logContactPositions = new();
     private readonly List<ConeFlight> cones = new();
-    private sealed class ConeFlight { public Transform t; public Vector3 from, to; public float began; public bool hit; public readonly HashSet<ExtraHelpBuffScript> helpers = new(); }
+    const float ConeWindup=.28f;
+    private Transform[] workerHands;
+    private Animator[] workerAnimators;
+    private float[] workerIdleHeights;
+    static readonly int ThrowState=Animator.StringToHash("attack_once");
+    private sealed class ConeFlight { public Transform hand; public Animator animator; public bool released; public Transform t; public Vector3 from, to; public float began; public bool hit; public readonly HashSet<ExtraHelpBuffScript> helpers = new(); }
     private struct Window { public float from, to; public HighwayPrimaryHazard kind; public int group; }
     private readonly List<Window> windows = new();
     private static float S(string key) => HighwayChapter2Data.Value(key);
@@ -119,20 +178,28 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         Active = this; Route = GetComponent<HighwayRoute>();
         Excavator = GetComponent<HighwayExcavatorEncounter>();
         Player = FindFirstObjectByType<PlayerScript>();
-        vehicles = GetComponentsInChildren<HighwayVehicleEnemy>(true);
+        BindVehicles(false);
         if (ui != null) { ui.Chosen = Choose; ui.Cancelled = RestoreClock; }
-        foreach (var vehicle in vehicles) { vehicle.Defeated = OnVehicleDefeated; vehicle.ProjectileHit = OnProjectileHit; }
+    }
+
+    private void Start()
+    {
+        if (!Running && enabled)
+        {
+            var scenery = GetComponent<HighwayChapter2Revision>() ?? gameObject.AddComponent<HighwayChapter2Revision>();
+            scenery.PrepareStaticBackground();
+        }
     }
 
     public void BeginRun()
     {
+        if(Player){Player.DamageTaken-=OnPlayerDamaged;Player.DamageTaken+=OnPlayerDamaged;}
         Active = this; Running = true; elapsed = quietUntil = fastCollisionReadyAt = 0;
         RoadChoice = ExitChoice = -1; GrantedBonus = null; shieldReady = false;
         TankerChains = DestroyedVehicles = RandomBonuses = LogsReleased = ShieldBlocks = VehicleProjectileHits = 0;
         clearedAccidents.Clear(); contactedTollGroups.Clear(); nearMissed.Clear(); Timeline.Clear(); RestoreClock();
         GetComponent<EncounterPlacementController>()?.BeginNewRun();
-        vehicles = GetComponentsInChildren<HighwayVehicleEnemy>(true);
-        foreach (var vehicle in vehicles) { vehicle.Defeated = OnVehicleDefeated; vehicle.ProjectileHit = OnProjectileHit; vehicle.ResetForRun(); }
+        BindVehicles(true);
         trafficGroups.Clear();trafficGroups.AddRange(vehicles.GroupBy(v=>v.group).Select(g=>g.ToArray()));
         approachGroups.Clear();
         // Rows still enter atomically. Split their motion only so the faster left lane isn't slowed back to the row minimum.
@@ -165,6 +232,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         Player.originalMoveSpeed = S("runSpeed");
         ui?.ResetForRun(); feedback?.Prepare(Player);
         PrepareBonusChoices();
+        RebindNormalBonusPads();
         foreach (var gate in mysteryGates) { gate.claimed = gate.pendingCoins = gate.coinGrantInFlight = gate.coinOutcomeUncertain = false; gate.pendingCoinAmount = 0; gate.coinRetryDelay = 0; gate.root.gameObject.SetActive(true); }
         rainLogPass = false; logDone = logReleased = logHit = LogActive = false; logHelpers.Clear(); workHelpers.Clear();
         logCollider=singleLog!=null?singleLog.GetComponent<BoxCollider>():null;playerCollider=Player.GetComponent<Collider>();
@@ -189,12 +257,20 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         if (logTruck != null) logTruck.gameObject.SetActive(false);
         if (singleLog != null) singleLog.gameObject.SetActive(false);
         foreach (var cone in thrownCones) cone.gameObject.SetActive(false);
+        workerHands=new Transform[workers.Length];workerAnimators=new Animator[workers.Length];
+        for(int i=0;i<workers.Length;i++)
+        {
+            if(!workers[i])continue;
+            workerAnimators[i]=workers[i].GetComponentInChildren<Animator>(true);
+            workerHands[i]=workers[i].GetComponentsInChildren<Transform>(true).FirstOrDefault(t=>t.name=="RightHand");
+        }
         cones.Clear(); nextCone = 0; workContact = false; deer?.ResetForRun();
         if (hole != null) { hole.gameObject.SetActive(false); hole.gameObject.SetActive(true); }
         BuildWindows();
         Excavator?.BeginRun();
         Revision = GetComponent<HighwayChapter2Revision>() ?? gameObject.AddComponent<HighwayChapter2Revision>();
         Revision.Prepare(this);
+        workerIdleHeights=workers.Select(w=>w && w.childCount>0?w.GetChild(0).localPosition.y:0f).ToArray();
         // Post-toll cars can wait independently at their start. Keep the authored group ID for contact damage.
         float tollAt = S("tollAt");
         trafficGroups.Clear();
@@ -227,14 +303,14 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         if (!Running || Player == null || Route == null) return;
         // Only death/clear ends the chapter run. A pause (settings, app switch) used to set Running=false here,
         // and nothing restarted it, so forks, traffic and the open-road section stayed off after resuming.
-        if (Player.currentHealth <= 0 || CanvasScript.isGameOver) { Running = false; Revision?.EndNovemberEffects(); ui?.SetRush(false); GameSpeed.SetSectionScale(1f); RestoreClock(); return; }
+        if (Player.currentHealth <= 0 || CanvasScript.isGameOver) { Running = false; HideTelegraphs(); Revision?.EndNovemberEffects(); ui?.SetRush(false); GameSpeed.SetSectionScale(1f); RestoreClock(); return; }
         if (!TimeManager.isGameRunning) return;
         GameSpeed.SetSectionScale(RushActive ? Mathf.Min(RushTimeScale, 2f / GameSpeed.UserScale) : 1f);
         float dt = Time.deltaTime * Mathf.Max(0, TimeManager.timeFactor);
         if (dt <= 0) return;
         elapsed += dt;
         float pd = Route.Distance;
-        if (RoadChoice < 0 && pd >= 360f && pd >= (Revision != null ? Revision.ChoiceStation : S("forkAt") - S("popupAhead")) && !PopupPending) OpenChoice(false);
+        if (RoadChoice < 0 && pd >= (Revision != null ? Revision.ChoiceStation : S("forkAt") - S("popupAhead")) && !PopupPending) OpenChoice(false);
         ui?.SetRush(RushActive);
         for (int i = 0; i < choiceRows.Length; i++)
         {
@@ -247,7 +323,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         foreach (var window in windows) if (WindowEnabled(window.group) && pd >= window.from && pd <= window.to) PrimaryHazard = window.kind;
         // The rubble stops the player at 309m. Reveal the next threat only
         // after that block clears, but before the camera leaves the tunnel.
-        if (pd >= HighwayChapter2Revision.TunnelCollapse + 1f) Excavator?.Tick(pd,elapsed);
+        if (!Revision || !Revision.WaitingForRubble || pd >= HighwayChapter2Revision.TunnelCollapse + 1f) Excavator?.Tick(pd,elapsed);
         TickLog(dt); TickWorkers(dt); TickBonuses(dt); TickOpposite(dt); TickTraffic(dt); Revision?.Tick(dt);
         if (shieldAura != null)
         {
@@ -265,7 +341,22 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
 
     private void LateUpdate()
     {
-        if (Running) EnemyHealthReadoutLayout.FinishTrafficLabels(Player);
+        if(!Running)return;
+        if(Revision && workerIdleHeights!=null && Route.Distance>=S("workAt")-S("workLead")-15f &&
+           Route.Distance<=S("workAt")+S("workTail")+30f)
+        {
+            for(int i=0;i<workerAnimators.Length;i++)
+            {
+                var anim=workerAnimators[i];if(!anim)continue;
+                var state=anim.GetCurrentAnimatorStateInfo(0);
+                var model=workers[i].GetChild(0);var position=model.localPosition;
+                position.y=workerIdleHeights[i]+(state.shortNameHash==ThrowState?Revision.WorkerThrowLift(state.normalizedTime):0);
+                model.localPosition=position;
+            }
+            // Animator evaluates after Update. Sample the presented hand on the release frame.
+            foreach(var cone in cones)
+                if(cone.hand && (!cone.released || cone.began==elapsed))cone.t.position=cone.from=cone.hand.position;
+        }
     }
 
     private void SetTollCanopyOpacity(float opacity)
@@ -346,8 +437,27 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             if (choiceRows[0]) PoseChoiceRow(0);
             ui.Publish(index == 0 ? "전방 정체! 앞차를 부수고 길을 여세요." : "도로가 한산합니다. 빠르게 달려볼까요?");
         }
+        RebindNormalBonusPads();
         Timeline.Add((toll ? "exit " : "road ") + index + " at " + Route.Distance.ToString("F1"));
         RestoreClock();
+    }
+    public void RebindNormalBonusPads()
+    {
+        var pairs=GetComponentsInChildren<BonusWallChoicePair>(true).Where(pair=>pair.Left && pair.Right)
+            .OrderBy(pair=>pair.Left.name,StringComparer.Ordinal).ToArray();
+        int count=Mathf.Min(pairs.Length,HighwayChapter2Data.Count("normalBonusCount"));
+        for(int i=0;i<count;i++)
+        {
+            float at=S("normalBonus"+(i+1));
+            var fork=Array.Find(Route.forks,f=>at>=f.start && at<=f.end);
+            if(fork==null)continue;
+            bool selectedDeck=(fork==Route.forks[0] ? RoadChoice : ExitChoice)==1;
+            Route.Sample(at,selectedDeck,out var center,out var heading);
+            var offset=Vector3.Cross(Vector3.up,heading)*S("normalBonusLane");
+            var rotation=Quaternion.LookRotation(heading);
+            pairs[i].Left.transform.SetPositionAndRotation(center+Vector3.up*.08f-offset,rotation);
+            pairs[i].Right.transform.SetPositionAndRotation(center+Vector3.up*.08f+offset,rotation);
+        }
     }
     private void RestoreClock()
     {
@@ -369,12 +479,13 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         RightBonus = HighwayUniqueBonus.Lifesteal;
         foreach (var legacy in uniqueCards) if (legacy) legacy.gameObject.SetActive(false);
         foreach (var pickup in exitPickups) if (pickup) pickup.enabled = false;
-        if (EndlessRun.Active) return;
         var amber = new Color(1f, .58f, .12f);
         var aqua = new Color(.21f, .88f, .84f);
         for (int i = 0; i < choiceRows.Length; i++)
         {
             if (choiceRows[i]) { choiceRows[i].gameObject.SetActive(false); Destroy(choiceRows[i].gameObject); }
+            choiceRows[i] = null;
+            if (EndlessRun.Active) continue;
             var row = new GameObject(i == 2 ? "Toll Bonus Wall Choice" : "Highway Bonus Wall Choice " + (i + 1)).transform;
             row.SetParent(transform, false); row.gameObject.SetActive(false); choiceRows[i] = row;
             // The first pair is repositioned onto the selected running deck when the branch is chosen.
@@ -407,7 +518,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
     {
         var pad = new GameObject("Bonus Pad").transform;
         pad.SetParent(root, false); pad.localPosition = new Vector3(offset, 0f, 0f);
-        BonusPadVisual.Ensure(pad)?.Configure(null, accent, BonusPadVisual.Mode.Normal, 2.55f);
+        BonusPadVisual.Ensure(pad)?.Configure(null, accent, BonusPadVisual.Mode.Normal, BonusPadWidth);
         var hologram = new GameObject("Hologram").transform;
         hologram.SetParent(pad, false); hologram.localPosition = Vector3.up * 2.05f;
         hologram.gameObject.AddComponent<NoryangjinFaceCamera>();
@@ -426,7 +537,9 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         text.rectTransform.sizeDelta = new Vector2(3.65f, 1.65f);
     }
 
-    public static int BonusSide(float lane) => lane <= -BonusChoiceDeadZone ? 0 : lane >= BonusChoiceDeadZone ? 1 : -1;
+    private static int TollSide(float lane) => lane <= -BonusChoiceDeadZone ? 0 : lane >= BonusChoiceDeadZone ? 1 : -1;
+    public static int BonusSide(float lane) =>
+        Mathf.Abs(Mathf.Abs(lane) - BonusPadHalfSpacing) <= BonusPadWidth * .5f + BonusPickupMargin ? TollSide(lane) : -1;
 
     // Use a swept progress crossing, independent of trigger cadence at X1, X2 or low FPS.
     public void ResolveBonusCrossing(float from, float to, float lane)
@@ -438,12 +551,13 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             if (choiceDone[i] || from >= at || to < at) continue;
             choiceDone[i] = true;
             if (choiceRows[i]) choiceRows[i].gameObject.SetActive(false);
-            int side = BonusSide(lane);
+            int side = i == 2 ? TollSide(lane) : BonusSide(lane);
             if (i == 2)
             {
                 if (ExitChoice >= 0) continue;
                 ExitChoice = side == 1 ? 1 : 0;
                 Route.SelectFork(1, ExitChoice == 1);
+                RebindNormalBonusPads();
                 if (!EndlessRun.Active && side >= 0) GrantUnique();
                 Timeline.Add("exit pickup " + side + " at " + at.ToString("F1"));
                 continue;
@@ -453,7 +567,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             if (side == 0) Player.ApplyRunAttackPercent(value);
             else Player.Heal(Player.MaxHealth * value / 100f);
             AddedBonusChoices++;
-            ui?.Publish(side == 0 ? "보너스: 공격력 +" + value + "%" : "보너스: 체력 " + value + "% 회복");
+            ui?.PublishReward(side == 0 ? "보너스: 공격력 +" + value + "%" : "보너스: 체력 " + value + "% 회복");
             Timeline.Add("wall " + i + " side " + side + " at " + at.ToString("F1"));
         }
     }
@@ -474,15 +588,17 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
 
     internal void ApplyPostTollTrafficImpact(PlayerScript player, float damage, int group)
     {
-        if (player == Player && Running && contactedTollGroups.Add(group))
-            TryApplyFastTrafficImpact(player, Mathf.Min(damage, player.MaxHealth * .08f));
+        if (player == Player && Running && !contactedTollGroups.Contains(group) &&
+            TryApplyFastTrafficImpact(player, Mathf.Min(damage, player.MaxHealth * .08f)))
+            contactedTollGroups.Add(group);
     }
 
     public bool IsProtected(float meeting, int ownGroup = 0)
     {
-        if (meeting <= quietUntil || PopupPending || (Revision != null && Revision.Protect(meeting))) return true;
-        foreach (float fork in new[] { S("forkAt"), S("tollAt") })
-            if (meeting >= fork - S("popupAhead") - S("popupQuiet") && meeting <= fork + S("popupQuiet")) return true;
+        if (meeting <= quietUntil || PopupPending || (Revision != null && Revision.ProtectTraffic(meeting,ownGroup))) return true;
+        float ahead=S("popupAhead"), quiet=S("popupQuiet");
+        bool NearChoice(float fork)=>meeting >= fork-ahead-quiet && meeting <= fork+quiet;
+        if(NearChoice(S("forkAt")) || NearChoice(S("tollAt")))return true;
         // The late two-route row is hand-placed between the hole and roadwork.
         // Keep both original hazard windows strict, but trim their generic 23m buffer for this row only.
         float margin=ownGroup==HighwayChapter2Revision.LateDecisionRow?0f:S("separation");
@@ -495,8 +611,11 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
     private void TickTraffic(float dt)
     {
         float pd = Route.Distance;
-        moving.Clear();
-        foreach (var vehicle in vehicles) if (vehicle.Active && !vehicle.Dead) moving.Add(vehicle);
+        moving.Clear(); moving.AddRange(activeVehicles);
+        foreach(var list in usedSections)list.Clear();
+        usedSections.Clear();
+        largestFootprint=longestHalfLength=0;
+        foreach(var car in moving)IndexVehicle(car);
         foreach (var group in trafficGroups)
         {
             var candidate=group[0];
@@ -521,12 +640,18 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             bool fits=true;foreach(var car in group)if(!SpawnFits(car)||(Excavator?.SuppressesTraffic(car.Distance,car.Distance,car.HalfLength,pd)??false)){fits=false;break;}if(!fits||!GroupClearAt(group,0,true))continue;
             float coins = candidate.routeChoice == HighwayVehicleRoute.Jam ? S("jamCoin") : candidate.routeChoice == HighwayVehicleRoute.Open ? S("openCoin") : 1;
             // Admit the whole front row atomically. A destroyed member opens its lane.
-            foreach(var car in group){car.Activate(car.routeChoice==HighwayVehicleRoute.Open,coins);car.Place(Route,UsesBranch(car));moving.Add(car);}
+            foreach(var car in group)
+            {
+                car.Activate(car.routeChoice==HighwayVehicleRoute.Open,coins);
+                car.Place(Route,UsesBranch(car));
+                if(car.Active){moving.Add(car);IndexVehicle(car);}
+            }
         }
         activeTrafficGroups.Clear();
         foreach(var group in approachGroups)
             foreach(var car in group)if(car.Active&&!car.Dead){activeTrafficGroups.Add(group);break;}
         activeTrafficGroups.Sort((a,b)=>FrontDistance(a).CompareTo(FrontDistance(b)));
+        float gap=Mathf.Max(7f,S("followGap"));
         foreach(var group in activeTrafficGroups)
         {
             float travel=float.PositiveInfinity;
@@ -535,10 +660,18 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
                 if(!car.Active||car.Dead)continue;
                 float patternFactor=LogActive||PopupPending?1:car.Boss?.TrafficSpeedFactor(dt,car.Distance-pd<=car.Boss.revealDistance&&car.Distance>=pd-3)??1;
                 float next=car.Distance-(LogActive||PopupPending?0:car.ApproachSpeed*dt*Mathf.Clamp01(patternFactor));
-                foreach(var leader in moving)
+                // A more distant leader cannot tighten this proposed step. Include a
+                // metre of rounding margin and retain exact branch and hull comparisons.
+                int first=TrafficSection(next-car.HalfLength-longestHalfLength-gap-1f);
+                int last=TrafficSection(car.Distance);
+                for(int s=first;s<=last;s++)
                 {
-                    if(Array.IndexOf(group,leader)>=0||!leader.Active||leader.Dead||leader.Distance>=car.Distance||UsesBranch(leader)!=UsesBranch(car)||Mathf.Abs(car.Lane-leader.Lane)>=car.HalfWidth+leader.HalfWidth+.1f)continue;
-                    next=HighwayChapter2Rules.FollowingDistance(next,car.Distance,leader.Distance,car.HalfLength,leader.HalfLength,Mathf.Max(7f,S("followGap")));
+                    if(!trafficSections.TryGetValue(s,out var section))continue;
+                    foreach(var leader in section)
+                    {
+                        if(Array.IndexOf(group,leader)>=0||!leader.Active||leader.Dead||leader.Distance>=car.Distance||UsesBranch(leader)!=UsesBranch(car)||Mathf.Abs(car.Lane-leader.Lane)>=car.HalfWidth+leader.HalfWidth+.1f)continue;
+                        next=HighwayChapter2Rules.FollowingDistance(next,car.Distance,leader.Distance,car.HalfLength,leader.HalfLength,gap);
+                    }
                 }
                 if(Excavator?.SuppressesTraffic(car.Distance,next,car.HalfLength,pd)??false)
                 {
@@ -561,7 +694,14 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             // Shared braking still preserves the lane cohort until a member is actually destroyed.
             foreach(var car in group)
             {
-                if(!car.Active||car.Dead)continue;car.Distance-=travel;car.Place(Route,UsesBranch(car));
+                if(!car.Active||car.Dead)continue;
+                int previous=TrafficSection(car.Distance);
+                var oldCell=TrafficCell(car.transform.position);
+                car.Distance-=travel;car.Place(Route,UsesBranch(car));
+                int section=TrafficSection(car.Distance);
+                var cell=TrafficCell(car.transform.position);
+                if(previous!=section){trafficSections[previous].Remove(car);AddToIndex(trafficSections,section,car);}
+                if(oldCell!=cell){trafficCells[oldCell].Remove(car);AddToIndex(trafficCells,cell,car);}
                 if(car.Distance<0||car.Distance<pd-S("trafficRecycleBehind"))car.Retire();
             }
         }
@@ -577,7 +717,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             {
                 if(!v.Active||v.Dead)continue;
                 if(v.Boss||v.accidentFront||v.speed<=0){scripted=true;break;}
-                if(revision.Protect(OncomingLaneTraffic.MeetingDistance(playerDistance,v.Distance,speed,v.ApproachSpeed)))protectedMember=true;
+                if(revision.ProtectTraffic(OncomingLaneTraffic.MeetingDistance(playerDistance,v.Distance,speed,v.ApproachSpeed),v.group))protectedMember=true;
             }
             if(!scripted&&protectedMember)foreach(var v in row)if(v.Active&&!v.Dead)v.Retire();
         }
@@ -592,39 +732,52 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         {
             if(!spawning&&(!car.Active||car.Dead))continue;
             car.SamplePose(Route,car.Distance-travel,UsesBranch(car),out var position,out var rotation);
-            // Inactive authored vehicles cannot collide. Include the new row itself
-            // during admission so its members retain the same mutual-clearance rule.
-            int count=moving.Count+(spawning?group.Length:0);
-            for(int index=0;index<count;index++)
+            // Row members share the proposed motion, including a row that has yet
+            // to spawn. External obstacles stay at their current world pose.
+            foreach(var other in group)
             {
-                var other=index<moving.Count?moving[index]:group[index-moving.Count];
-                if(other==car||other.Dead)continue;
-                bool together=Array.IndexOf(group,other)>=0;
-                if(!other.Active&&!(spawning&&together))continue;
-                Vector3 otherPosition;Quaternion otherRotation;
-                if(together)other.SamplePose(Route,other.Distance-travel,UsesBranch(other),out otherPosition,out otherRotation);
-                else{otherPosition=other.transform.position;otherRotation=other.transform.rotation;}
-                float reach=car.footprint.magnitude+other.footprint.magnitude+1;
-                if((position-otherPosition).sqrMagnitude>reach*reach)continue;
-                var a=car.ContactCollider;var b=other.ContactCollider;
-                if(a!=null&&b!=null&&Physics.ComputePenetration(a,position,rotation,b,otherPosition,otherRotation,out _,out float depth)&&depth>.015f)return false;
+                if(other==car || other.Dead || !spawning && !other.Active)continue;
+                other.SamplePose(Route,other.Distance-travel,UsesBranch(other),out var p,out var q);
+                if(VehiclePenetrates(car,position,rotation,other,p,q))return false;
+            }
+            float radius=car.footprint.magnitude+largestFootprint+1.01f;
+            var low=TrafficCell(position-Vector3.one*radius);
+            var high=TrafficCell(position+Vector3.one*radius);
+            for(int x=low.x;x<=high.x;x++)
+            for(int z=low.y;z<=high.y;z++)
+            {
+                if(!trafficCells.TryGetValue(new Vector2Int(x,z),out var cell))continue;
+                foreach(var other in cell)
+                {
+                    if(!other.Active || other.Dead || Array.IndexOf(group,other)>=0)continue;
+                    if(VehiclePenetrates(car,position,rotation,other,other.transform.position,other.transform.rotation))return false;
+                }
             }
         }
         return true;
     }
 
+    private static bool VehiclePenetrates(HighwayVehicleEnemy car,Vector3 position,Quaternion rotation,
+        HighwayVehicleEnemy other,Vector3 otherPosition,Quaternion otherRotation)
+    {
+        float reach=car.footprint.magnitude+other.footprint.magnitude+1;
+        if((position-otherPosition).sqrMagnitude>reach*reach)return false;
+        var a=car.ContactCollider;var b=other.ContactCollider;
+        return a && b && Physics.ComputePenetration(a,position,rotation,b,otherPosition,otherRotation,out _,out float depth) && depth>.015f;
+    }
+
     private bool SpawnFits(HighwayVehicleEnemy candidate)
     {
         bool reservePassage = candidate.Distance >= S("tollAt") && !candidate.Boss && !candidate.accidentFront;
+        bool branch = UsesBranch(candidate);
+        float gap = Mathf.Max(7f,S("followGap"));
         occupiedTollLanes.Clear();
         foreach (var other in moving)
         {
-            if (!other.Active || other.Dead) continue;
-            // Keep one continuous lane even if two rows brake together or their decks rejoin.
+            if (!other.Active || other.Dead || branch != UsesBranch(other)) continue;
+            if (Mathf.Abs(candidate.Distance-other.Distance) >= candidate.HalfLength+other.HalfLength+gap) continue;
+            if (Mathf.Abs(candidate.Lane-other.Lane) < candidate.HalfWidth+other.HalfWidth+.1f) return false;
             if (reservePassage) occupiedTollLanes.Add(new Vector2(other.Lane, other.HalfWidth));
-            if (UsesBranch(candidate) != UsesBranch(other)) continue;
-            if (HighwayChapter2Rules.Overlaps(candidate.Distance, candidate.Lane, candidate.HalfLength, candidate.HalfWidth,
-                other.Distance, other.Lane, other.HalfLength, other.HalfWidth, Mathf.Max(7f,S("followGap")), .1f)) return false;
         }
         return !reservePassage || HighwayChapter2Rules.LeavesPassage(candidate.Lane, candidate.HalfWidth,
             occupiedTollLanes, S("laneWidth"), passageRadius);
@@ -662,12 +815,20 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         if (projectile == null || !projectile.HasDamagePayload || !GrantedBonus.HasValue) return;
         if (GrantedBonus == HighwayUniqueBonus.ChainMissile)
         {
-            var targets = vehicles.Where(v => v != vehicle && v.Active && !v.Dead && UsesBranch(v) == UsesBranch(vehicle)
-                && Vector3.Distance(v.transform.position, vehicle.transform.position) <= S("chainRadius"))
-                .OrderBy(v => (v.transform.position - vehicle.transform.position).sqrMagnitude).Take(HighwayChapter2Data.Count("chainBounces")).ToArray();
-            Vector3 from = vehicle.transform.position + Vector3.up;
-            foreach (var target in targets)
+            shotTargets.Clear();
+            float radius=S("chainRadius");
+            foreach(var v in activeVehicles)
             {
+                if(v==vehicle || v.Dead || UsesBranch(v)!=UsesBranch(vehicle))continue;
+                var delta=v.transform.position-vehicle.transform.position;
+                if(delta.magnitude<=radius)shotTargets.Add((delta.sqrMagnitude,authoredOrder[v],v));
+            }
+            shotTargets.Sort((a,b)=>a.distance!=b.distance?a.distance.CompareTo(b.distance):a.order.CompareTo(b.order));
+            Vector3 from = vehicle.transform.position + Vector3.up;
+            int count=Mathf.Min(HighwayChapter2Data.Count("chainBounces"),shotTargets.Count);
+            for(int i=0;i<count;i++)
+            {
+                var target=shotTargets[i].vehicle;
                 feedback?.ChainMissile(from, target.transform.position + Vector3.up);
                 target.Combat.ReceiveVehicleDamage(projectile.LaunchDamage * S("chainDamage"), projectile); from = target.transform.position + Vector3.up;
             }
@@ -676,9 +837,14 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         {
             feedback?.Shatter(vehicle.transform.position + Vector3.up);
             float radius = S("chainRadius") * S("shatterMultiplier");
-            foreach (var target in vehicles.Where(v => v != vehicle && v.Active && !v.Dead).ToArray())
+            shotTargets.Clear();
+            foreach(var v in activeVehicles)if(v!=vehicle && !v.Dead)shotTargets.Add((0,0,v));
+            foreach (var item in shotTargets)
+            {
+                var target=item.vehicle;
                 if (Vector3.Distance(target.transform.position, vehicle.transform.position) <= radius)
                     target.Combat.ReceiveVehicleDamage(projectile.LaunchDamage * S("chainDamage"), projectile);
+            }
         }
     }
 
@@ -699,7 +865,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         else if (GrantedBonus == HighwayUniqueBonus.Lifesteal)
             Player.CombatGrowth.Select(RunCombatGrowth.Kind.Lifesteal);
         foreach (var card in uniqueCards) card.gameObject.SetActive(false);
-        ui.Publish("요금소 통과! " + HighwayChapter2UI.BonusName(GrantedBonus.Value) + " 획득");
+        ui.PublishReward("요금소 통과! " + HighwayChapter2UI.BonusName(GrantedBonus.Value) + " 획득");
         Timeline.Add("unique " + GrantedBonus + " at " + Route.Distance.ToString("F1"));
     }
 
@@ -742,7 +908,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
                 else { BulletScript.AddMissileDurationPercent(percent); message = "미사일 사거리 +" + percent + "%"; }
             }
             else { Player.ApplyDamage(Player.MaxHealth * S("missDamage"), PlayerDamageCause.NegativeBonus); message = "꽝! 체력 -5%"; }
-            ui.Publish("랜덤 보너스: " + message); Timeline.Add("random " + outcome + " at " + Route.Distance.ToString("F1"));
+            ui.PublishReward("랜덤 보너스: " + message); Timeline.Add("random " + outcome + " at " + Route.Distance.ToString("F1"));
         }
     }
 
@@ -766,7 +932,7 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         catch (Exception error) { Debug.LogException(error); }
         try { DamagePopupFX.ShowCoin(Player.transform.position + Vector3.up * 2, gate.pendingCoinAmount); }
         catch (Exception error) { Debug.LogException(error); }
-        try { ui?.Publish("랜덤 보너스: 코인 +" + gate.pendingCoinAmount); }
+        try { ui?.PublishReward("랜덤 보너스: 코인 +" + gate.pendingCoinAmount); }
         catch (Exception error) { Debug.LogException(error); }
         Timeline.Add("random 2 at " + Route.Distance.ToString("F1"));
     }
@@ -820,11 +986,20 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
 
     private void TickOpposite(float dt)
     {
-        Array.Sort(oppositeOrder, (a, b) => oppositeDistances[b].CompareTo(oppositeDistances[a]));
+        compareOpposite ??= (a,b)=>oppositeDistances[b].CompareTo(oppositeDistances[a]);
+        Array.Sort(oppositeOrder,compareOpposite);
+        foreach(var laneDistances in oppositeLanes)laneDistances.Clear();
+        for(int k=oppositeOrder.Length-1;k>=0;k--)
+        {
+            int j=oppositeOrder[k];
+            if(!oppositeHeld[j])oppositeLanes[j%3].Add(oppositeDistances[j]);
+        }
         foreach (int i in oppositeOrder)
         {
             var car = oppositeCars[i]; if (car == null) continue;
             int lane = i % 3;
+            var positions=oppositeLanes[lane];
+            if(!oppositeHeld[i])positions.RemoveAt(positions.BinarySearch(oppositeDistances[i]));
             bool reserveLogLane = lane == 0 && Route.Distance >= S("logStart") - S("trafficVisibleAhead")
                 && (!logDone || logTruck != null && logTruck.gameObject.activeSelf);
             if (oppositeHeld[i])
@@ -833,21 +1008,27 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
                 oppositeHeld[i] = false; oppositeDistances[i] = Route.Distance - S("trafficRecycleBehind");
             }
             float before = oppositeDistances[i], d = before + S("oppositeSpeed") * dt;
-            for (int j = 0; j < oppositeCars.Length; j++)
-                if (j != i && !oppositeHeld[j] && j % 3 == lane && oppositeDistances[j] > before)
-                    d = Mathf.Min(d, Mathf.Max(before, oppositeDistances[j] - S("oppositeGap")));
+            int low=0,high=positions.Count;
+            while(low<high)
+            {
+                int mid=(low+high)/2;
+                if(positions[mid]<=before)low=mid+1;else high=mid;
+            }
+            if(low<positions.Count)d=Mathf.Min(d,Mathf.Max(before,positions[low]-S("oppositeGap")));
             if (lane == 0 && logTruck != null && logTruck.gameObject.activeSelf && logTruckDistance > before)
                 d = Mathf.Min(d, Mathf.Max(before, logTruckDistance - S("oppositeGap")));
             if((Excavator?.SuppressesTraffic(before,d,4f,Route.Distance)??false) ||
                HighwayChapter2Revision.ReservesOppositeCrashTraffic(Route.Distance,before,d))
             {
                 oppositeDistances[i]=Route.Distance-S("trafficRecycleBehind");
+                InsertDistance(positions,oppositeDistances[i]);
                 car.gameObject.SetActive(false);
                 continue;
             }
             if (d > Mathf.Min(Route.length, Route.Distance + S("trafficVisibleAhead")))
-            { oppositeDistances[i] = Route.Distance - S("trafficRecycleBehind"); oppositeHeld[i] = reserveLogLane; car.gameObject.SetActive(false); continue; }
+            { oppositeDistances[i] = Route.Distance - S("trafficRecycleBehind"); oppositeHeld[i] = reserveLogLane; if(!reserveLogLane)InsertDistance(positions,oppositeDistances[i]); car.gameObject.SetActive(false); continue; }
             oppositeDistances[i] = d;
+            InsertDistance(positions,d);
             var extent = oppositeExtents[i];
             if (d < extent.y || d + extent.y > Route.length || InBufferedTunnel(Route.Distance) || InBufferedTunnel(d, extent.y) ||
                 oppositeMedianEdge.Count < 2 || oppositeMedianEdge.Count != Route.centers.Length)
@@ -859,6 +1040,12 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             car.SetPositionAndRotation((rear + front) * .5f, Quaternion.LookRotation(front - rear));
             car.gameObject.SetActive(true);
         }
+    }
+
+    private static void InsertDistance(List<float> positions,float distance)
+    {
+        int index=positions.BinarySearch(distance);
+        positions.Insert(index<0?~index:index,distance);
     }
 
     private void TickLog(float dt)
@@ -875,7 +1062,9 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         if (!LogActive && !logDone && Route.Distance >= S("logStart"))
         {
             LogActive = true; logBegan = elapsed;
-            logTruckDistance = Route.Distance + (rainLogPass ? 17f : S("crashLead"));
+            // The first drop stays outside the d132 tunnel portal, even with a clear opposing lane.
+            float lead = rainLogPass ? 17f : LogsReleased == 0 ? 25f : S("crashLead");
+            logTruckDistance = Route.Distance + lead;
             // The preceding northbound convoy drove out of view naturally; its rentals stay held until this truck passes.
             logTruck.gameObject.SetActive(true);
             logLane = UnityEngine.Random.Range(-S("laneWidth"), S("laneWidth"));
@@ -894,10 +1083,12 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         }
         if (!LogActive) return;
         float age = elapsed - logBegan;
+        bool wasReleased=logReleased;
         if (!logReleased && age >= releaseDelay)
         {
             logReleased = true; LogsReleased++; logStation = logTruckDistance; lastBounce = -1;
-            singleLog.gameObject.SetActive(true); if(!(Revision?.RainActive ?? false))ui?.Publish("트럭에서 통나무가 떨어졌다!");
+            logContactPositions.Clear();
+            singleLog.gameObject.SetActive(true); if(!(Revision?.RainActive ?? false))ui?.PublishWarning("트럭에서 통나무가 떨어졌다!");
         }
         if (!logReleased) return;
         float t = age - releaseDelay, duration = S("logSeconds");
@@ -913,17 +1104,38 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
         Route.Sample(d, false, out var p, out var forward);
         HighwayChapter2Rules.RollingLogPose(p, forward, laneNow, t, bounce, speed, logRadius, logHalfLength, logCentreOffset,
             out var pivot, out var rotation, out var centre);
+        var previousRotation=wasReleased ? singleLog.rotation : rotation;
+        var previousCentre=wasReleased ? singleLog.position+previousRotation*logCentreOffset : centre;
         singleLog.SetPositionAndRotation(pivot, rotation);
         if (bounce < .25f && t - lastBounce > .35f) { lastBounce = t; var contact = centre - Vector3.up * (logRadius - .05f); feedback?.Dust(contact); feedback?.WoodChips(contact); }
         foreach (var helper in ExtraHelpBuffScript.ActiveHelpers)
-            if (HelperHazardContact.Eligible(helper,Player) && HelperHazardContact.Penetrates(helper,logCollider))
+            if (HelperHazardContact.Eligible(helper,Player) && !logHelpers.Contains(helper) && SweptHit(helper.GetComponent<Collider>()))
                 HelperHazardContact.Once(helper,Player,logHelpers,HighwayChapter2Rules.RollingLogDamageFraction);
-        if (!logHit && logCollider!=null && playerCollider!=null
-            &&Physics.ComputePenetration(logCollider,logCollider.transform.position,logCollider.transform.rotation,playerCollider,playerCollider.transform.position,playerCollider.transform.rotation,out _,out _))
+        if (!logHit && SweptHit(playerCollider))
         { logHit = true; Player.ApplyDamage(Player.MaxHealth * HighwayChapter2Rules.RollingLogDamageFraction, PlayerDamageCause.Other); }
         if (t >= duration)
         {
             LogActive = false; logDone = true; singleLog.gameObject.SetActive(false);
+            if(rainLogPass)ui?.ReleaseHazard();
+        }
+
+        bool SweptHit(Collider contact)
+        {
+            if(!logCollider || !logCollider.enabled || !contact || !contact.enabled)return false;
+            var position=contact.transform.position;
+            if(!logContactPositions.TryGetValue(contact,out var previous))previous=position;
+            logContactPositions[contact]=position;
+            float travel=((centre-previousCentre)-(position-previous)).magnitude;
+            int steps=Mathf.Clamp(Mathf.CeilToInt(travel/.4f),1,32);
+            for(int i=1;i<=steps;i++)
+            {
+                float fraction=i/(float)steps;
+                var roll=Quaternion.Slerp(previousRotation,rotation,fraction);
+                var logPivot=Vector3.Lerp(previousCentre,centre,fraction)-roll*logCentreOffset;
+                if(Physics.ComputePenetration(logCollider,logPivot,roll,contact,Vector3.Lerp(previous,position,fraction),
+                    contact.transform.rotation,out _,out _))return true;
+            }
+            return false;
         }
     }
 
@@ -938,30 +1150,54 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
             {
                 int index = Mathf.FloorToInt(elapsed / S("coneInterval")) % workers.Length;
                 var worker = workers[index];
-                var animation = worker.GetComponentInChildren<Animator>();
+                var animation = workerAnimators[index];
                 if (animation != null && animation.HasState(0, Animator.StringToHash("attack_once"))) animation.Play("attack_once", 0, 0);
-                float at = Mathf.Min(S("workAt") + S("workTail"), pd + S("runSpeed") * S("coneFlight"));
+                float at = Mathf.Min(S("workAt") + S("workTail"), pd + S("runSpeed") * (S("coneFlight")+ConeWindup));
                 Route.Sample(at, false, out var centre, out var forward);
                 float lane = (index % 2 == 0 ? -1 : 0) * S("laneWidth");
-                Vector3 hand = worker.position + worker.forward * .8f + worker.right * .35f + Vector3.up * 1.1f;
-                if (animation != null && animation.isHuman && animation.GetBoneTransform(HumanBodyBones.RightHand) != null) hand = animation.GetBoneTransform(HumanBodyBones.RightHand).position;
-                cones.Add(new ConeFlight { t = available, from = hand,
-                    to = centre + Vector3.Cross(Vector3.up, forward) * lane, began = elapsed });
+                var hand=workerHands[index] ? workerHands[index] : worker;
+                available.SetPositionAndRotation(hand.position,Quaternion.identity);
+                var landing=centre+Vector3.Cross(Vector3.up,forward)*lane+Vector3.up*.01f;
+                Revision?.ShowConeLanding(available,landing);
+                cones.Add(new ConeFlight { t=available,hand=hand,animator=animation,from=hand.position,
+                    to=landing,began=elapsed });
                 available.gameObject.SetActive(true); nextCone = elapsed + S("coneInterval");
                 feedback?.Dust(worker.position);
             }
         }
         for (int i = cones.Count - 1; i >= 0; i--)
         {
-            var cone = cones[i]; float u = (elapsed - cone.began) / S("coneFlight");
-            if (u >= 1.3f) { cone.t.gameObject.SetActive(false); cones.RemoveAt(i); continue; }
-            cone.t.position = Vector3.Lerp(cone.from, cone.to, Mathf.Clamp01(u)) + Vector3.up * (Mathf.Sin(Mathf.Clamp01(u) * Mathf.PI) * 2.5f);
-            cone.t.Rotate(Vector3.right, dt * 400, Space.Self);
+            var cone=cones[i];
+            if(!cone.t || !cone.t.gameObject.activeSelf)
+            {
+                Revision?.HideConeLanding(cone.t);cones.RemoveAt(i);continue;
+            }
+            if(!cone.hand)cone.released=true; // A suspended pre-windup-version flight already has a launch point.
+            if(!cone.released)
+            {
+                if(cone.hand)cone.from=cone.hand.position;
+                cone.t.position=cone.from;
+                if(elapsed-cone.began<ConeWindup)continue;
+                cone.released=true;cone.began=elapsed;
+            }
+            float u=(elapsed-cone.began)/S("coneFlight");
+            if(u>=1 || cone.hit)Revision?.HideConeLanding(cone.t);
+            if(u>=1.3f)
+            {
+                cone.t.gameObject.SetActive(false);cones.RemoveAt(i);
+                if(cone.animator)cone.animator.Play("idle",0,0);
+                continue;
+            }
+            float flight=Mathf.Clamp01(u);
+            var rotation=Quaternion.Euler(360f*flight,0,0);
+            var pivot=Vector3.up*.4975f;
+            var basePoint=Vector3.Lerp(cone.from,cone.to,flight)+Vector3.up*(Mathf.Sin(flight*Mathf.PI)*2.5f);
+            cone.t.SetPositionAndRotation(u>=1?cone.to:basePoint+pivot-rotation*pivot,u>=1?Quaternion.identity:rotation);
             foreach (var helper in ExtraHelpBuffScript.ActiveHelpers)
                 if (HelperHazardContact.Eligible(helper,Player) && Vector3.Distance(cone.t.position,helper.transform.position+Vector3.up)<1.3f)
                     HelperHazardContact.Once(helper,Player,cone.helpers,S("coneDamage"));
             if (!cone.hit && Vector3.Distance(cone.t.position, Player.transform.position + Vector3.up) < 1.3f)
-            { cone.hit = true; Player.ApplyDamage(Player.MaxHealth * S("coneDamage"), PlayerDamageCause.Other); feedback?.Dust(cone.t.position); }
+            { cone.hit = true; Revision?.HideConeLanding(cone.t); Player.ApplyDamage(Player.MaxHealth * S("coneDamage"), PlayerDamageCause.Other); feedback?.Dust(cone.t.position); }
         }
         if (active)
         {
@@ -971,14 +1207,26 @@ public sealed class HighwayChapter2Controller : MonoBehaviour
                 if (HelperHazardContact.Eligible(helper,Player) && HelperHazardContact.Footprint(helper.transform.position,workCentre,workForward,S("followGap"),S("vehicleWidth")*.5f))
                     HelperHazardContact.Once(helper,Player,workHelpers,S("coneDamage"));
         }
-        if (active && !workContact && Mathf.Abs(pd - S("workAt")) < S("followGap")
-            && Mathf.Abs(RouteFrame.Lane(Player.transform.position, pd) - HighwayChapter2Data.Lane(S("workLane"))) < S("vehicleWidth") * .5f)
+        float lateral=Mathf.Abs(RouteFrame.Lane(Player.transform.position,pd)-HighwayChapter2Data.Lane(S("workLane")));
+        bool truckContact=Mathf.Abs(pd-(S("workAt")+20f))<=4.02f && lateral<=1.85f;
+        if (!workContact && (truckContact || active && Mathf.Abs(pd-S("workAt"))<S("followGap") && lateral<S("vehicleWidth")*.5f))
         { workContact = true; Player.ApplyDamage(Player.MaxHealth * S("coneDamage"), PlayerDamageCause.Roadblock); }
     }
 
+    void OnPlayerDamaged(float amount,PlayerDamageCause cause)
+    {
+        if(Player && Player.currentHealth<=0)HideTelegraphs();
+    }
+    void HideTelegraphs()
+    {
+        Revision?.HideTelegraphs();
+        if(deer)deer.ResetForRun();
+        ui?.ClearNotices();
+    }
     private void OnDisable()
     {
-        RestoreClock(); Running = false;ui?.SetRush(false); GameSpeed.SetSectionScale(1f);
+        if(Player)Player.DamageTaken-=OnPlayerDamaged;
+        HideTelegraphs(); RestoreClock(); Running = false;ui?.SetRush(false); GameSpeed.SetSectionScale(1f);
         if(canopyBlend.Count!=0)SetTollCanopyOpacity(1f);
         if (Active == this) Active = null;
     }

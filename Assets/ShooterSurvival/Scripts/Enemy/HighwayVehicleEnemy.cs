@@ -20,6 +20,7 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
     public int group;
     public bool accidentFront;
     public Action<HighwayVehicleEnemy> Defeated;
+    internal Action<HighwayVehicleEnemy> MembershipChanged;
     public Action<HighwayVehicleEnemy, BulletScript> ProjectileHit;
     public EnemyScript_space Combat { get; private set; }
     public BossCombatant Boss { get; private set; }
@@ -60,10 +61,20 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
             healthNumber.outlineWidth = .24f;
         }
     }
-    Transform ordinaryOpenBody;
+    Transform ordinaryOpenBody, emergencyTriangle;
+    Vector2 ordinaryFootprint;
+    Vector3 ordinaryBoxCenter, ordinaryBoxSize;
     public void ConfigureSpeedRaceBody(Transform graphic)
     {
         if(!graphic||!body||routeChoice!=HighwayVehicleRoute.Open)return;
+        if(contact is BoxCollider hull)
+        {
+            if(!ordinaryOpenBody){ordinaryFootprint=footprint;ordinaryBoxSize=hull.size;ordinaryBoxCenter=hull.center;}
+            var fitted=HighwayChapter2Revision.LocalVisualBounds(graphic,transform);
+            hull.center=fitted.center;
+            hull.size=fitted.size;
+            footprint=new Vector2(fitted.extents.x,fitted.extents.z);
+        }
         if(!ordinaryOpenBody)ordinaryOpenBody=body;
         ordinaryOpenBody.gameObject.SetActive(false);
         body=graphic;
@@ -80,9 +91,7 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
     private Vector3 lastPosition;
     private MeshRenderer mainRenderer;
     private Camera viewCamera;
-    private float nextVisibilityCheck;
     private int displayedHealth=int.MinValue;
-    private bool labelVisible;
     public int VisibilityChecks { get; private set; }
     public bool HealthLabelVisible => healthNumber!=null&&healthNumber.transform.parent.gameObject.activeSelf;
     public Collider ContactCollider => contact;
@@ -93,6 +102,12 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
         Boss = GetComponent<BossCombatant>();
         contact = GetComponent<Collider>();
         tint = new MaterialPropertyBlock();
+        emergencyTriangle=transform.Find("Red emergency triangle");
+        if(emergencyTriangle)
+        {
+            var stripe=emergencyTriangle.Find("Reflective centre");
+            if(stripe){stripe.localPosition=new Vector3(0,.13f,.055f);stripe.localScale=new Vector3(.38f,.075f,.012f);}
+        }
         CacheBodyVisuals();
         viewCamera=Camera.main;
         lastPosition = transform.position;
@@ -168,10 +183,17 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
             body=originalBody;footprint=originalFootprint;hull.center=originalColliderCenter;hull.size=originalColliderSize;
             CacheBodyVisuals();
         }
-        if(ordinaryOpenBody && body!=ordinaryOpenBody){if(body)body.gameObject.SetActive(false);body=ordinaryOpenBody;CacheBodyVisuals();}
+        if(ordinaryOpenBody)
+        {
+            if(body && body!=ordinaryOpenBody)body.gameObject.SetActive(false);
+            body=ordinaryOpenBody;footprint=ordinaryFootprint;
+            if(contact is BoxCollider box){box.center=ordinaryBoxCenter;box.size=ordinaryBoxSize;}
+            CacheBodyVisuals();
+        }
         if (placement != null) ConfigurePlacement(placement);
         Distance = station; Lane = HighwayChapter2Data.Lane(laneIndex);
         Active = Spawned = contacted = false;
+        MembershipChanged?.Invoke(this);
         Show(false);
     }
 
@@ -179,23 +201,26 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
     {
         if (Spawned || placement == null || !placement.enabled) return;
         FastContact = fast; Spawned = Active = true;
+        MembershipChanged?.Invoke(this);
         Combat.ConfigureRewards(placement.dropBonusAltar, Mathf.RoundToInt((reviewCoinReward>=0?reviewCoinReward:placement.coinReward) * coinMultiplier));
         Show(true);
     }
 
     public void Retire()
     {
+        bool wasActive=Active;
         Active = false;
+        if(wasActive)MembershipChanged?.Invoke(this);
         Show(false);
     }
     public void Skip() { Spawned = true; Retire(); }
 
     private void Show(bool visible)
     {
-        nextVisibilityCheck=0;displayedHealth=int.MinValue;labelVisible=false;
+        displayedHealth=int.MinValue;
         if (body != null) body.gameObject.SetActive(visible);
-        // LateUpdate enables the label only after the actual body passes the visibility checks.
-        if (healthNumber != null) healthNumber.transform.parent.gameObject.SetActive(false);
+        if(emergencyTriangle)emergencyTriangle.gameObject.SetActive(visible);
+        if (!visible && healthNumber != null) healthNumber.transform.parent.gameObject.SetActive(false);
         if (contact == null) contact = GetComponent<Collider>();
         if (contact != null) contact.enabled = visible && !Dead;
         foreach (var trail in speedTrails) if (trail != null) { trail.emitting = visible && FastContact; if (!visible) trail.Clear(); }
@@ -237,6 +262,7 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
     {
         if (!Active) return;
         Active = false;
+        MembershipChanged?.Invoke(this);
         Defeated?.Invoke(this);
         Show(false);
     }
@@ -262,22 +288,6 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
                 if (clearView) smoke.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 else if (!smoke.isPlaying) smoke.Play(true);
             }
-        if (healthNumber != null)
-        {
-            bool bodyHidden=mainRenderer==null||!mainRenderer.enabled||mainRenderer.forceRenderingOff||!mainRenderer.gameObject.activeInHierarchy;
-            if(bodyHidden || player == null || Vector3.Dot(transform.position - player.transform.position, player.transform.forward) <= 1f)
-                labelVisible=false;
-            else if(Time.unscaledTime>=nextVisibilityCheck)
-            {
-                labelVisible=BodyVisibleToPlayer();VisibilityChecks++;
-                nextVisibilityCheck=Time.unscaledTime+.12f+Mathf.Abs(GetInstanceID()%7)*.005f;
-            }
-            var labelRoot=healthNumber.transform.parent;
-            if(labelRoot.gameObject.activeSelf!=labelVisible)labelRoot.gameObject.SetActive(labelVisible);
-            int health=Mathf.CeilToInt(Combat.CurrentHealth);
-            if(health!=displayedHealth){displayedHealth=health;MaterText.Set(healthNumber, health.ToString("N0"));healthNumber.color=kind==HighwayVehicleKind.Tanker?new Color(1,.86f,.1f):Color.white;}
-            if(labelVisible&&viewCamera!=null)labelRoot.rotation=viewCamera.transform.rotation;
-        }
         if (lamps.Length == 0) return;
         if (tint == null) tint = new MaterialPropertyBlock();
         for (int i = 0; i < lamps.Length; i++)
@@ -290,6 +300,27 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
         }
     }
 
+    // Called with the final camera pose, just before the shared crowd/plate layout.
+    internal void PrepareHealthLabel(Camera camera, PlayerScript player)
+    {
+        if (!healthNumber || !isActiveAndEnabled || Dead || !player) return;
+        viewCamera = camera;
+        bool visible = Vector3.Dot(transform.position-player.transform.position, player.transform.forward)>1f && BodyVisibleToPlayer();
+        var labelRoot = healthNumber.transform.parent;
+        if (labelRoot.gameObject.activeSelf != visible) labelRoot.gameObject.SetActive(visible);
+        if (!visible || !healthNumber.isActiveAndEnabled || !healthNumber.canvas || !healthNumber.canvas.isActiveAndEnabled) return;
+        int health = Mathf.CeilToInt(Combat.CurrentHealth);
+        if (health != displayedHealth)
+        {
+            displayedHealth = health;
+            var value = health.ToString("N0");
+            if (healthNumber.text != value) MaterText.Set(healthNumber,value);
+            var color = kind==HighwayVehicleKind.Tanker ? new Color(1,.86f,.1f) : Color.white;
+            if (healthNumber.color != color) healthNumber.color = color;
+        }
+        if (EnemyHealthReadoutLayout.RotationChanged(labelRoot.rotation,camera.transform.rotation)) labelRoot.rotation = camera.transform.rotation;
+    }
+
     private bool BodyVisibleToPlayer()
     {
         if(viewCamera==null)viewCamera=Camera.main;
@@ -297,6 +328,7 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
         var chapter=HighwayChapter2Controller.Active;
         float labelDistance=Mathf.Max(70f, HighwayChapter2Data.Value("healthLabelDistance"));
         if(chapter==null||chapter.Player==null||(transform.position-chapter.Player.transform.position).sqrMagnitude>labelDistance*labelDistance)return false;
+        VisibilityChecks++;
         var bounds=mainRenderer.bounds;float left=float.PositiveInfinity,right=float.NegativeInfinity,bottom=float.PositiveInfinity,top=float.NegativeInfinity;
         for(int i=0;i<8;i++)
         {
@@ -309,9 +341,13 @@ public sealed class HighwayVehicleEnemy : MonoBehaviour
         if(Physics.Raycast(viewCamera.transform.position,ray.normalized,out var hit,Mathf.Max(0,ray.magnitude-.1f),~0,QueryTriggerInteraction.Ignore)
             &&hit.collider.GetComponentInParent<PlayerScript>()==null)return false;
         var sight=new Ray(viewCamera.transform.position,ray.normalized);
-        foreach(var other in chapter.ActiveVehicles)
+        var active=chapter.ActiveVehicles;
+        for(int i=0;i<active.Count;i++)
+        {
+            var other=active[i];
             if(other!=this&&other.Active&&!other.Dead&&other.ContactCollider!=null&&other.ContactCollider.enabled
                 &&other.ContactCollider.Raycast(sight,out _,Mathf.Max(0,ray.magnitude-.1f)))return false;
+        }
         return true;
     }
 }

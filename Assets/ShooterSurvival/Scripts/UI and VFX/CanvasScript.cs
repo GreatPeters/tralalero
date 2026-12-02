@@ -1,4 +1,4 @@
-﻿using TMPro;
+using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using System.Collections;
@@ -45,6 +45,9 @@ namespace IndianOceanAssets.ShooterSurvival
         private int runStartingCoins;
         private string rewardRoundId;
         private bool progressRewardGranted;
+        private bool progressRewardInFlight;
+        private bool pendingVictory;
+        private float nextVictoryRetry;
         private int progressRewardCoins;
         private static bool reloadInputSuppressed;
 
@@ -53,41 +56,101 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private IEnumerator ReleaseReloadInput()
         {
-            var group = GetComponent<CanvasGroup>();
-            bool added = group == null;
-            if (added) group = gameObject.AddComponent<CanvasGroup>();
-            bool wasInteractable = group.interactable;
-            group.interactable = false;
-            // A fast second click must not activate a different button in the new lobby.
-            yield return new WaitForSecondsRealtime(.3f);
-            while (Input.GetMouseButton(0) || Input.touchCount > 0)
-                yield return null;
-            group.interactable = wasInteractable;
-            if (added) Destroy(group);
+            int generation = AcquireInputRelease();
+            reloadInputHolders++;
+            try
+            {
+                // A fast second click must not activate a different button in the new lobby.
+                yield return new WaitForSecondsRealtime(.3f);
+                while (generation == inputReleaseGeneration && (Input.GetMouseButton(0) || Input.touchCount > 0))
+                    yield return null;
+            }
+            finally
+            {
+                if (generation == inputReleaseGeneration && reloadInputHolders > 0 && --reloadInputHolders == 0)
+                    reloadInputSuppressed = false;
+                ReleaseInput(generation);
+            }
+            if (generation != inputReleaseGeneration) yield break;
             playerScript?.ResetStartGesture();
-            reloadInputSuppressed = false;
+        }
+
+        private CanvasGroup inputReleaseGroup;
+        private bool inputReleaseWasInteractable;
+        private int inputReleaseHolders;
+        private int inputReleaseGeneration;
+        private int reloadInputHolders;
+
+        private int AcquireInputRelease()
+        {
+            if (inputReleaseHolders == 0 || inputReleaseGroup == null)
+            {
+                // A removed target cancels only reload work already accepted by this canvas.
+                if (reloadInputHolders > 0) reloadInputSuppressed = false;
+                reloadInputHolders = 0;
+                inputReleaseGeneration++;
+                inputReleaseHolders = 0;
+                inputReleaseGroup = GetComponent<CanvasGroup>();
+                if (inputReleaseGroup == null) inputReleaseGroup = gameObject.AddComponent<CanvasGroup>();
+                inputReleaseWasInteractable = inputReleaseGroup.interactable;
+            }
+            inputReleaseHolders++;
+            inputReleaseGroup.interactable = false;
+            return inputReleaseGeneration;
+        }
+
+        private void ReleaseInput(int generation)
+        {
+            if (generation != inputReleaseGeneration || inputReleaseHolders == 0) return;
+            if (--inputReleaseHolders == 0) RestoreReleasedInput();
+        }
+
+        private void RestoreReleasedInput()
+        {
+            if (inputReleaseGroup != null) inputReleaseGroup.interactable = inputReleaseWasInteractable;
+            // Retain a newly created neutral group: deferred Destroy could remove it during another return.
+            inputReleaseGroup = null;
+            inputReleaseHolders = 0;
+        }
+
+        private void OnDisable()
+        {
+            // Disabled objects can stop coroutines before their finally block executes.
+            if (reloadInputHolders > 0) reloadInputSuppressed = false;
+            reloadInputHolders = 0;
+            inputReleaseGeneration++;
+            RestoreReleasedInput();
         }
 
 
 
         private void Start()
         {
+            // The lobby also owns a flush observer after gameplay scenes are replaced.
+            if(GetComponent<AccountProgressPause>()==null)gameObject.AddComponent<AccountProgressPause>();
             // Apply settings to UI sliders and player
 
             if (platform == Platform.PC)
                 GetComponent<CanvasScaler>().referenceResolution = new Vector2(1920, 1080);
             else
-                GetComponent<CanvasScaler>().referenceResolution = new Vector2(1080, 1920);
+            {
+                var scaler=GetComponent<CanvasScaler>();
+                scaler.referenceResolution = new Vector2(1080, 1920);
+                scaler.screenMatchMode=CanvasScaler.ScreenMatchMode.Expand;
+            }
 
             playerScript = FindFirstObjectByType<PlayerScript>();
             UpgradeStatManager.S?.SyncFromPurchasedLevels();
             playerScript?.ConfigureCanvasScript(this);
+            CoastalPracticeTutorial.Install(this);
             playerScoreText = playerScoreUI.GetComponent<TextMeshProUGUI>();
-            playerScoreText.text = "0";
+            MaterText.Set(playerScoreText, "0");
             DamagePopupFX.Prewarm(damagePopupPrefab);
             scorePopAnimator = playerScoreUI.GetComponent<Animator>();
+            FullUIHudPresentation.CounterAndPause(playerScoreText, pauseButton);
             attackDebugText ??= FindAttackDebugText();
             ResolvePlayerStatusHud();
+            FullUIHudTopBar.Attach(this, playerStatusHud, playerScoreText);
 
             if (playerStatusHud != null && playerScript != null)
             {
@@ -105,11 +168,26 @@ namespace IndianOceanAssets.ShooterSurvival
             if (TimeManager.Instance.isForwardMarchScene == false) ftue_Script = FindFirstObjectByType<FTUE_script>();
             if (reloadInputSuppressed) StartCoroutine(ReleaseReloadInput());
             speedToggle = GameSpeedToggle.Create(this);
+            weaponModeToggle = WeaponModeToggle.Create(this, playerScript);
+            HoldoutDirectionPad.Create(this, playerScript);
+            BossHealthHud.Create(this, playerScript);
             ChapterProgressHud.Create(this);
+            DifficultyHud.Create(this);
             rowGate = EnemyRowGate.Ensure(this);
+            OptionalReplayUI.Create(this);
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.SceneReady();
+            ModeUpgradeCards.Ensure(this);
+            MaxHealthDamageUpgradeCard.Ensure(this);
+            CriticalUpgradeCards.Ensure(this);
+            CampaignRunContinuation.SceneReady(this);
+            AccountLobbyUI.Create(this);
+            LobbyNoticeUI.Create(this);
+            EndlessRun.SceneReady(this);
+            ControllerMenuNavigation.Install(this);
         }
 
         private GameSpeedToggle speedToggle;
+        private WeaponModeToggle weaponModeToggle;
         private EnemyRowGate rowGate;
 
         private void Update()
@@ -118,14 +196,35 @@ namespace IndianOceanAssets.ShooterSurvival
             GameSpeed.SetRunning(TimeManager.isGameRunning && !isGameOver);
             // While the overlay replaces this scene asynchronously, the old scene must not
             // re-detect the dead player and run the defeat sequence (sound/analytics) again.
+            // Both controls belong to the same visible gameplay context. A stale running flag must never expose them over the lobby.
+            bool showRunControls = TimeManager.isGameRunning && !isGameOver && TimeManager.timeFactor > 0f &&
+                pauseButton != null && pauseButton.activeInHierarchy && !LoadingOverlay.IsLoading && !OpeningStoryUI.IsBlockingGameplay &&
+                (startAreaImg == null || !startAreaImg.gameObject.activeInHierarchy) &&
+                (pauseMenuUI == null || !pauseMenuUI.activeInHierarchy) && (settingsMenuUI == null || !settingsMenuUI.activeInHierarchy);
+            // Use elapsed real play time, independent of X1/X2. Menus, boss title
+            // holds and OS background time do not consume either timer.
+            if (showRunControls && Time.timeScale > 0f && !interruptedWhileAway && playerScript != null)
+                playerScript.WeaponMode.AdvanceSwitchClock(Time.unscaledDeltaTime);
+            if (weaponModeToggle != null && weaponModeToggle.gameObject.activeSelf != showRunControls) weaponModeToggle.gameObject.SetActive(showRunControls);
+            if (speedToggle != null && speedToggle.gameObject.activeSelf != showRunControls) speedToggle.gameObject.SetActive(showRunControls);
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.ObserveContext(Time.unscaledDeltaTime,
+                TimeManager.isGameRunning && !isGameOver && TimeManager.timeFactor > 0f && Time.timeScale > 0f &&
+                !LoadingOverlay.IsLoading && !OpeningStoryUI.IsBlockingGameplay &&
+                (pauseMenuUI == null || !pauseMenuUI.activeInHierarchy) &&
+                (settingsMenuUI == null || !settingsMenuUI.activeInHierarchy));
+            AccountProgressRuntime.ObserveContext(Time.unscaledDeltaTime,
+                TimeManager.isGameRunning && !isGameOver && TimeManager.timeFactor > 0f && Time.timeScale > 0f &&
+                !LoadingOverlay.IsLoading && !OpeningStoryUI.IsBlockingGameplay &&
+                (pauseMenuUI == null || !pauseMenuUI.activeInHierarchy) &&
+                (settingsMenuUI == null || !settingsMenuUI.activeInHierarchy));
             if (LoadingOverlay.IsLoading) return;
-            if (speedToggle != null)
+            if(pendingVictory&&Time.unscaledTime>=nextVictoryRetry)
             {
-                bool show = TimeManager.isGameRunning && !isGameOver && pauseButton != null && pauseButton.activeSelf;
-                if (speedToggle.gameObject.activeSelf != show) speedToggle.gameObject.SetActive(show);
+                nextVictoryRetry=Time.unscaledTime+1;
+                YouWin();
             }
             if (TimeManager.isGameRunning) activeRunSeconds += Time.deltaTime * Mathf.Max(0f, TimeManager.timeFactor);
-            if (playerScript.currentHealth == 0 && !isGameOver)
+            if (playerScript.currentHealth == 0 && !isGameOver && !ReplayPracticeSession.HandleDeath())
                 StartCoroutine(GameOverSequence(3f));
 
             UpdateScore();
@@ -133,10 +232,14 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void PlayerPressedStartButton()
         {
+            if(pendingVictory || LoadingOverlay.ReleasingSceneAssets)return;
+            if (AccountLobbyUI.Blocking || LobbyNoticeUI.Blocking || DeviceCheatSession.BlocksRunStart || CampaignRunContinuation.BlocksStart) return;
+            if (OptionalReplayUI.For(gameObject.scene)?.BlocksCampaignInput == true) return;
             if (reloadInputSuppressed) return;
             if (Account.PlayAccountService.Instance?.BlocksGameplay == true) return;
             if (settingsMenuUI != null && settingsMenuUI.activeInHierarchy || pauseMenuUI != null && pauseMenuUI.activeInHierarchy) return;
-            if (OpeningStoryUI.IsBlockingGameplay || Ads.RewardedAdsService.Instance?.BlockingConsentForm == true || FindFirstObjectByType<CosmeticShopUI>() != null || TimeManager.isGameRunning || isGameOver) return;
+            if (OpeningStoryUI.IsBlockingGameplay || (Ads.RewardedAdsService.Instance?.BlockingConsentForm == true || Ads.RewardedAdsService.Instance?.Showing == true) || FindFirstObjectByType<CosmeticShopUI>() != null || TimeManager.isGameRunning || isGameOver) return;
+            CampaignRunContinuation.BeginRun(this);
             activeRunSeconds = 0f;
             rowGate?.ResetGate();
             rewardRoundId = System.Guid.NewGuid().ToString("N");
@@ -162,7 +265,7 @@ namespace IndianOceanAssets.ShooterSurvival
             // Horizontal-start input bypasses the legacy Start button's UI events.
             if (pauseButton != null) pauseButton.SetActive(true);
 
-            if (ftue_Script != null) StartCoroutine(ftue_Script.ShowDisplay(0, 3));
+            if (ftue_Script != null && !EndlessRun.Active) StartCoroutine(ftue_Script.ShowDisplay(0, 3));
 
             if (playerScript != null)
             {
@@ -181,16 +284,27 @@ namespace IndianOceanAssets.ShooterSurvival
 
             GameplayAnalytics.BeginRun(playerScript);
             FindFirstObjectByType<ChapterProgression>()?.BeginRun();
+            var replayChapter = FindFirstObjectByType<ChapterProgression>();
+            if (playerScript != null)
+            {
+                ReplayRunRecords.Ensure(playerScript).Begin(playerScript, replayChapter != null ? replayChapter.chapter : 1);
+                playerScript.GetComponent<HelperSupportRoles>()?.BeginRun();
+            }
+            OptionalReplayUI.For(gameObject.scene)?.BeginRun();
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.BeginRun(playerScript, rewardRoundId, replayChapter != null ? replayChapter.chapter : 1);
+            AccountProgressRuntime.BeginRun(playerScript, rewardRoundId, replayChapter != null ? replayChapter.chapter : 1);
+            ProfilePlayRuntime.Started(playerScript,rewardRoundId);
             var activeChapter = FindFirstObjectByType<ChapterProgression>();
-            if (activeChapter != null) { PlayerPrefs.SetInt("chapter_last_played", Mathf.Clamp(activeChapter.chapter, 1, 5)); PlayerPrefs.Save(); }
+            if (activeChapter != null && !ReplayFeaturePolicy.SuppressCampaignWrites) { PlayerPrefs.SetInt("chapter_last_played", Mathf.Clamp(activeChapter.chapter, 1, 5)); PlayerPrefs.Save(); }
         }
 
         // Essential proposal 5: leaving the app mid-run opens the settings/pause panel instead of
         // letting the run continue or restart. On return the panel stays open (the player closes it
         // to resume) and touches that were held while switching back are ignored.
         private bool interruptedWhileAway;
-        private void OnApplicationPause(bool paused) => HandleInterruption(paused);
-        private void OnApplicationFocus(bool focused) => HandleInterruption(!focused);
+        readonly ApplicationInterruptionState applicationInterruption = new ApplicationInterruptionState();
+        private void OnApplicationPause(bool paused) => HandleInterruption(applicationInterruption.SetPaused(paused));
+        private void OnApplicationFocus(bool focused) => HandleInterruption(applicationInterruption.SetFocused(focused));
 
         private void HandleInterruption(bool away)
         {
@@ -203,6 +317,7 @@ namespace IndianOceanAssets.ShooterSurvival
                         settingsMenuUI != null && settingsMenuUI.activeInHierarchy,
                         pauseMenuUI != null && pauseMenuUI.activeInHierarchy))
                     PauseGame();
+                CampaignRunContinuation.Suspend(this);
                 return;
             }
             if (!interruptedWhileAway) return;
@@ -215,19 +330,15 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private IEnumerator ReleaseInputAfterReturn()
         {
-            var group = GetComponent<CanvasGroup>();
-            bool added = group == null;
-            if (added) group = gameObject.AddComponent<CanvasGroup>();
-            bool wasInteractable = group.interactable;
-            group.interactable = false;
-            yield return new WaitForSecondsRealtime(.25f);
-            while (Input.GetMouseButton(0) || Input.touchCount > 0) yield return null;
-            if (group != null)
+            int generation = AcquireInputRelease();
+            try
             {
-                group.interactable = wasInteractable;
-                if (added) Destroy(group);
+                yield return new WaitForSecondsRealtime(.25f);
+                while (generation == inputReleaseGeneration && (Input.GetMouseButton(0) || Input.touchCount > 0))
+                    yield return null;
             }
-            playerScript?.ResetStartGesture();
+            finally { ReleaseInput(generation); }
+            if (generation == inputReleaseGeneration) playerScript?.ResetStartGesture();
         }
 
         public bool IsStartAreaActive()
@@ -257,9 +368,12 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ChangeGameMode()
         {
+            if (ReplayFeaturePolicy.SuppressCampaignWrites || OptionalReplayUI.For(gameObject.scene)?.BlocksCampaignInput == true) return;
             GameplayAnalytics.EndRun(
                 GameplayAnalytics.OutcomeAbandoned,
                 playerScript);
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.CancelRun();
+            AccountProgressRuntime.CancelRun();
 
             if (TimeManager.Instance.isForwardMarchScene)
                 SceneManager.LoadScene("Forward March Mode");
@@ -281,8 +395,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ChangeVolume()
         {
-            SettingsManager.Instance.soundVolume = volumeSlider.value;
-            SettingsManager.Instance.SaveSettings();
+            // Old serialized slider events no longer change the binary sound setting.
             SettingsManager.Instance.ApplyAudioSettings();
         }
 
@@ -297,6 +410,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private IEnumerator GameOverSequence(float delay)
         {
+            if (EndlessRun.HandleDeath()) yield break;
             GameOver();
             // Let the shark's death/fall read before covering it with results.
             yield return new WaitForSecondsRealtime(.9f);
@@ -317,17 +431,22 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private void GameOver()
         {
+            if (EndlessRun.HandleDeath()) return;
+            CampaignRunContinuation.EndRun();
+            string replayRecords = playerScript != null ? playerScript.GetComponent<ReplayRunRecords>()?.Finish(false) : "";
             GameAudioService.Play(GameSound.Defeat);
             GrantProgressReward();
             GameplayAnalytics.EndRun(
                 GameplayAnalytics.OutcomeDeath,
                 playerScript);
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.CompleteRun(playerScript, rewardRoundId, false, false);
+            AccountProgressRuntime.CompleteRun(playerScript, rewardRoundId, false, false);
             scoreParent.SetActive(false);
             pauseButton.SetActive(false);
             SetAttackDebugVisible(false);
             isGameOver = true;
             gameOverUI.GetComponent<DefeatPresentation>()?.SetDamageCause(playerScript);
-            gameOverUI.GetComponent<DefeatPresentation>()?.SetResult(activeRunSeconds, Mathf.Max(0, (MoneyScript.S != null ? MoneyScript.S.Coin : 0) - runStartingCoins), rewardRoundId, progressRewardCoins);
+            gameOverUI.GetComponent<DefeatPresentation>()?.SetResult(activeRunSeconds, Mathf.Max(0, (MoneyScript.S != null ? MoneyScript.S.Coin : 0) - runStartingCoins), rewardRoundId, progressRewardCoins, replayRecords);
             gameOverUI.SetActive(false);
             TimeManager.timeFactor = 0;
             TimeManager.isGameRunning = false;
@@ -336,9 +455,21 @@ namespace IndianOceanAssets.ShooterSurvival
         public void YouWin()
         {
             if (isGameOver || playerScript != null && playerScript.currentHealth <= 0f) return;
-            GameAudioService.Play(GameSound.Victory);
+            if (EndlessRun.HandleWin()) return;
+            if (ReplayPracticeSession.HandleWin()) return;
             GrantProgressReward();
-            FindFirstObjectByType<ChapterProgression>()?.CompleteChapter();
+            var clear=FindFirstObjectByType<ChapterProgression>();
+            if(clear!=null&&!clear.CompleteChapter())
+            {
+                pendingVictory=true;nextVictoryRetry=Time.unscaledTime+1;
+                if(pauseButton!=null)pauseButton.SetActive(false);
+                TimeManager.isGameRunning=false;TimeManager.timeFactor=0;
+                if(clear.clearRewardText!=null)MaterText.Set(clear.clearRewardText,"진행을 저장하는 중입니다...");
+                return;
+            }
+            pendingVictory=false;
+            CampaignRunContinuation.EndRun();
+            GameAudioService.Play(GameSound.Victory);
 
             GameplayAnalytics.EndRun(
                 GameplayAnalytics.OutcomeWin,
@@ -351,33 +482,72 @@ namespace IndianOceanAssets.ShooterSurvival
             TimeManager.isGameRunning = false;
             TimeManager.timeFactor = 0;
 
-            if (playerScript != null) playerScript.PlayWinDance();
-
             var progression = FindFirstObjectByType<ChapterProgression>();
-            if (progression == null || !progression.TryAdvanceAutomatically())
-                StartCoroutine(ShowWinScreenAfterDelay());
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.CompleteRun(playerScript, rewardRoundId, true, progression != null && progression.Completed);
+            AccountProgressRuntime.CompleteRun(playerScript, rewardRoundId, true, progression != null && progression.Completed);
+            // Intermediate exits lead directly into the next place; save the victory
+            // pose for the final offering instead of dancing in a road entrance.
+            if (playerScript != null && (progression == null || string.IsNullOrEmpty(progression.EffectiveNextScene))) playerScript.PlayWinDance();
+            if (playerScript != null) playerScript.GetComponent<ReplayRunRecords>()?.Finish(true);
+            void ContinueAfterRecord()
+            {
+                if (this == null) return;
+                if (progression == null || !progression.TryAdvanceAutomatically())
+                {
+                    if (playerScript != null) playerScript.PlayWinDance();
+                    StartCoroutine(ShowWinScreenAfterDelay());
+                }
+            }
+            // Keep personal records, but do not interrupt the chapter movie with a second result modal.
+            ContinueAfterRecord();
         }
 
         private IEnumerator ShowWinScreenAfterDelay()
         {
             yield return new WaitForSecondsRealtime(2);
+            var progression = FindFirstObjectByType<ChapterProgression>();
+            if (progression != null) yield return progression.PresentEnding();
             ShowWinScreen();
+            yield return ChapterReviewRequest.AfterClear(progression != null && progression.Completed);
+        }
+
+        public void RecordReadyPracticeStart()=>ProfilePlayRuntime.Started(playerScript,rewardRoundId,true);
+
+        public void ResumeAccountProgress()
+        {
+            var progression = GetComponent<ChapterProgression>();
+            AccountProgressRuntime.BeginRun(playerScript, rewardRoundId, progression != null ? progression.chapter : 1);
+        }
+
+        public bool CommitCampaignClear(CampaignStage stage,out int jewels)
+        {
+            jewels = 0;
+            if (!CampaignClearRewards.TryResolve(stage, gameObject.scene.name, out int first, out int repeat)) return false;
+            return AccountProgressRuntime.CompleteCampaignRun(playerScript, rewardRoundId, stage, first, repeat, out jewels);
         }
 
         private void GrantProgressReward()
         {
-            if (progressRewardGranted || string.IsNullOrEmpty(rewardRoundId) || MoneyScript.S == null) return;
-            progressRewardGranted = true;
+            if (ReplayFeaturePolicy.SuppressCampaignWrites) return;
+            if (progressRewardGranted || progressRewardInFlight || string.IsNullOrEmpty(rewardRoundId) || MoneyScript.S == null) return;
             if (!EnvironmentVariableTables.TryGetFloat("progressCoinPerCheckpoint_" + ChapterSceneKey.Resolve(gameObject.scene.name), out var rate)) return;
             float interval = EnvironmentVariableTables.TryGetFloat("progressRewardInterval", out var configuredInterval) ? configuredInterval : 15;
             int maximum = EnvironmentVariableTables.TryGetFloat("progressRewardMaximum", out var configuredMaximum) ? Mathf.Clamp(Mathf.FloorToInt(configuredMaximum), 0, 1000) : 20;
             int earned = RunProgressReward.Calculate(activeRunSeconds, interval, Mathf.Clamp(Mathf.FloorToInt(rate), 0, 10000), maximum);
-            progressRewardCoins = Mathf.Min(earned, int.MaxValue - MoneyScript.S.Coin);
-            if (progressRewardCoins > 0) MoneyScript.S.GetCoin(progressRewardCoins);
+            int pending = Mathf.Min(earned, int.MaxValue - MoneyScript.S.Coin);
+            progressRewardInFlight = true;
+            try
+            {
+                if (pending > 0 && !MoneyScript.S.TryGetCoin(pending)) return;
+                progressRewardCoins = pending;
+                progressRewardGranted = true;
+            }
+            finally { progressRewardInFlight = false; }
         }
 
         private void ShowWinScreen()
         {
+            FullUIVictoryPresentation.Victory(this);
             youWinUI.SetActive(true);
         }
 
@@ -387,7 +557,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
             if (currentScore != previousScore)
             {
-                playerScoreText.text = currentScore.ToString();
+                MaterText.Set(playerScoreText, currentScore.ToString());
                 if (scorePopAnimator != null && scorePopAnimator.runtimeAnimatorController != null && scorePopAnimator.isActiveAndEnabled)
                     scorePopAnimator.SetTrigger("ScoreInc");
                 previousScore = currentScore;
@@ -396,7 +566,8 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ResumeGame()
         {
-            if (isGameOver) return;
+            if (ReplayFeaturePolicy.Practice || OptionalReplayUI.For(gameObject.scene)?.BlocksCampaignInput == true) return;
+            if (isGameOver || !CampaignRunContinuation.PrepareResume()) return;
             GameAudioService.Play(GameSound.Resume);
             pauseMenuUI.SetActive(false);
             settingsMenuUI.SetActive(false);
@@ -408,8 +579,18 @@ namespace IndianOceanAssets.ShooterSurvival
             pauseButton.SetActive(true);
         }
 
+        // Only explicit in-run Back / the settings lobby action use confirmation.
+        // PauseGame remains the interruption/controller-loss owner.
+        public void RequestLobbyReturn() => HarborLobbyReturnPrompt.Request(this);
+
         public void PauseGame()
         {
+            if (ReplayFeaturePolicy.Practice)
+            {
+                TimeManager.isGameRunning = false; TimeManager.timeFactor = 0;
+                OptionalReplayUI.For(gameObject.scene)?.ShowPracticeExit(); return;
+            }
+            if (OptionalReplayUI.For(gameObject.scene)?.BlocksCampaignInput == true) return;
             var harbor = settingsMenuUI != null ? settingsMenuUI.GetComponent<HarborSettingsPanel>() : null;
             if (harbor != null && !isGameOver) { harbor.Open(true); return; }
             if (!isGameOver)
@@ -437,7 +618,7 @@ namespace IndianOceanAssets.ShooterSurvival
             if (attackDebugText == null)
                 return;
 
-            attackDebugText.text = $"ATT : {Mathf.RoundToInt(currentDamage)}";
+            MaterText.SetFormat(attackDebugText, "ATT : {0}", string.Format(System.Globalization.CultureInfo.CurrentCulture, "{0}", System.Math.Round(currentDamage, System.MidpointRounding.AwayFromZero)));
         }
 
         public void UpdatePlayerHealthStatus(float currentHealth, float maxHealth)
@@ -503,11 +684,17 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void LoadGame()
         {
+            if (EndlessRun.Active) { EndlessRun.ReturnToLobby(); return; }
+            if (ReplayFeaturePolicy.Practice) { ReplayPracticeSession.Return(); return; }
+            if (OptionalReplayUI.For(gameObject.scene)?.BlocksCampaignInput == true) return;
             if (reloadInputSuppressed) return;
+            CampaignRunContinuation.EndRun();
             reloadInputSuppressed = true;
             GameplayAnalytics.EndRun(
                 GameplayAnalytics.OutcomeAbandoned,
                 playerScript);
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.CancelRun();
+            AccountProgressRuntime.CancelRun();
 
             Scene activeScene = SceneManager.GetActiveScene();
             TimeManager.timeFactor = 0;
@@ -518,15 +705,24 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void QuitGame()
         {
+            CampaignRunContinuation.EndRun();
             GameplayAnalytics.EndRun(
                 GameplayAnalytics.OutcomeAbandoned,
                 playerScript);
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.CancelRun();
+            AccountProgressRuntime.CancelRun();
             GameplayAnalytics.Flush();
             Application.Quit();
         }
 
         public void SettingsMenu()
         {
+            if (ReplayFeaturePolicy.Practice)
+            {
+                TimeManager.isGameRunning = false; TimeManager.timeFactor = 0;
+                OptionalReplayUI.For(gameObject.scene)?.ShowPracticeExit(); return;
+            }
+            if (OptionalReplayUI.For(gameObject.scene)?.BlocksCampaignInput == true) return;
             var harbor = settingsMenuUI != null ? settingsMenuUI.GetComponent<HarborSettingsPanel>() : null;
             if (harbor != null) { harbor.Open(TimeManager.isGameRunning); return; }
             settingsMenuUI.SetActive(true);

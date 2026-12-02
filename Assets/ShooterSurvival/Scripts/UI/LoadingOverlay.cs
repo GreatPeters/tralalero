@@ -1,40 +1,48 @@
 using System.Collections;
+using IndianOceanAssets.ShooterSurvival;
 using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
-// Essential proposal 7 (2026-10-06): scene loads show a spinner and a tip, hide the world and
+// Scene loads show the destination, a sneaker motif and a tip, hide the world and
 // block input until the new scene has rendered. No percentage is shown because Unity's
 // single-scene progress jumps from 0.9 to done and would be a fake number.
 public sealed class LoadingOverlay : MonoBehaviour
 {
-    // Every tip states a rule that the code enforces; keep them in sync with gameplay.
-    public static readonly string[] Tips =
-    {
-        "챕터를 클리어하면 다음 챕터를 시작할 수 있어요.",
-        "적과 부딪히면 서로 남은 체력만큼 피해를 주고받아요.",
-        "모은 코인으로 공격력과 체력을 강화할 수 있어요.",
-        "오른쪽 아래 X2 버튼으로 게임 속도를 두 배로 올릴 수 있어요.",
-        "줄지어 선 적은 최소 한 명을 쓰러뜨려야 지나갈 수 있어요.",
-    };
-
+    internal static bool ReleasingSceneAssets { get; private set; }
+    // Authoring source: MasterText.xlsx / 로딩팁. No loading-time delay is added for tips.
+    public static string[] Tips => System.Array.ConvertAll(MaterText.LoadingTips,x=>MaterText.Get(x.textKey));
+    static string previousTip;
+    LoadingTipDefinition[] tipPool;
+    Image tipImage;
+    float nextTipAt;
     private static LoadingOverlay instance;
-    private static int tipCursor = -1;
-    private RectTransform spinner;
+    private RectTransform shoe;
+    private Image[] steps;
     private TMP_Text tip;
+    private TMP_Text destination;
     private CanvasGroup group;
     private bool loading;
 
     public static bool IsLoading => instance != null && instance.loading;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    private static void ResetStatics() { instance = null; tipCursor = -1; }
+    private static void ResetStatics() { instance = null; previousTip = null; }
 
     public static string NextTip()
     {
-        tipCursor = (tipCursor + 1) % Tips.Length;
-        return Tips[tipCursor];
+        var selected=LoadingTipSelector.Select(MaterText.LoadingTips,previousTip,Random.Range(0,int.MaxValue));
+        if(selected==null)return "";previousTip=selected.id;return MaterText.Get(selected.textKey);
+    }
+    void ChooseTip()
+    {
+        var selected=LoadingTipSelector.Select(tipPool,previousTip,Random.Range(0,int.MaxValue));
+        MaterText.Set(tip,selected==null?"":MaterText.Get(selected.textKey));
+        if(selected!=null)previousTip=selected.id;
+        var sprite=selected==null||string.IsNullOrEmpty(selected.imageKey)?null:Resources.Load<Sprite>(selected.imageKey);
+        tipImage.sprite=sprite;tipImage.enabled=sprite!=null;nextTipAt=Time.unscaledTime+6;
+        FullUIFlowPresentation.LoadingTip(tip,tipImage);
     }
 
     // Shows the overlay first, waits one rendered frame, then loads. Falls back to a plain load
@@ -70,7 +78,7 @@ public sealed class LoadingOverlay : MonoBehaviour
         var canvas = root.GetComponent<Canvas>();
         canvas.renderMode = RenderMode.ScreenSpaceOverlay; canvas.sortingOrder = 1000;
         var scaler = root.GetComponent<CanvasScaler>();
-        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize; scaler.referenceResolution = new Vector2(1080, 1920); scaler.matchWidthOrHeight = 0;
+        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize; scaler.referenceResolution = new Vector2(1080, 1920); scaler.matchWidthOrHeight = 0; scaler.screenMatchMode=CanvasScaler.ScreenMatchMode.Expand;
         instance = root.AddComponent<LoadingOverlay>();
         instance.group = root.GetComponent<CanvasGroup>();
         instance.Build(root.transform);
@@ -81,16 +89,39 @@ public sealed class LoadingOverlay : MonoBehaviour
     private void Build(Transform root)
     {
         var shade = Child(root, "Shade", 0, 0, 1, 1).gameObject.AddComponent<Image>();
-        shade.color = new Color(.02f, .06f, .14f, 1f); shade.raycastTarget = true; // blocks every touch
+        shade.color = new Color(.025f, .075f, .19f, 1f); shade.raycastTarget = true;
+        var sea = Resources.Load<Sprite>("UI/ArtCraft20261015/LoadingSea");
+        if (sea != null)
+        {
+            shade.sprite = sea; shade.color = Color.white;
+            var cover=shade.gameObject.AddComponent<AspectRatioFitter>();
+            cover.aspectMode=AspectRatioFitter.AspectMode.EnvelopeParent;
+            cover.aspectRatio=sea.rect.width/sea.rect.height;
+        }
         var font = Resources.Load<TMP_FontAsset>("UI/CoastalRoundedJua SDF");
-        spinner = Child(root, "Spinner", .5f, .5f, .5f, .5f);
-        spinner.sizeDelta = new Vector2(150, 150); spinner.anchoredPosition = new Vector2(0, 120);
-        var ring = spinner.gameObject.AddComponent<RawImage>(); ring.texture = SpinnerTexture(); ring.raycastTarget = false;
-        var title = Text(root, "Title", font, "불러오는 중", 58, .1f, .44f, .9f, .50f);
-        title.color = new Color(1f, .93f, .72f);
-        tip = Text(root, "Tip", font, "", 40, .1f, .30f, .9f, .41f);
-        tip.color = new Color(.86f, .93f, 1f);
+        destination = Text(root,"Destination",font,"",52,.1f,.67f,.9f,.735f);
+        destination.color=HarborSettingsStyle.Cream;
+        shoe = Child(root,"Sneaker",.5f,.53f,.5f,.53f);
+        shoe.sizeDelta=new Vector2(260,260);
+        var icon=shoe.gameObject.AddComponent<Image>();
+        icon.sprite=Resources.Load<Sprite>("UI/LoadingSneaker");icon.preserveAspect=true;icon.raycastTarget=false;
+        var title = Text(root, "Title", font, "불러오는 중", 36, .1f, .405f, .9f, .445f);
+        title.color = new Color(.71f,.83f,.91f);
+        steps=new Image[3];
+        for(int i=0;i<steps.Length;i++)
+        {
+            var rect=Child(root,"Step"+i,.5f,.375f,.5f,.375f);rect.sizeDelta=new Vector2(13,13);rect.anchoredPosition=new Vector2((i-1)*31,0);
+            steps[i]=rect.gameObject.AddComponent<Image>();steps[i].sprite=HarborSettingsStyle.Disc;steps[i].raycastTarget=false;
+        }
+        var rule=Child(root,"TipRule",.39f,.225f,.61f,.226f).gameObject.AddComponent<Image>();
+        rule.color=new Color(.8f,.71f,.43f,.55f);rule.raycastTarget=false;
+        tipImage=Child(root,"TipIllustration",.35f,.245f,.65f,.355f).gameObject.AddComponent<Image>();
+        tipImage.preserveAspect=true;tipImage.raycastTarget=false;
+        tip = Text(root, "Tip", font, "", 33, .14f, .12f, .86f, .205f);
+        tip.color = new Color(.78f, .85f, .89f);
         tip.textWrappingMode = TextWrappingModes.Normal;
+        FullUIFlowPresentation.Loading(root,destination,title,tip,tipImage);
+        LoadingReferencePresentation.Watch(root);
     }
 
     private static RectTransform Child(Transform parent, string name, float x0, float y0, float x1, float y1)
@@ -103,52 +134,70 @@ public sealed class LoadingOverlay : MonoBehaviour
 
     private static TMP_Text Text(Transform parent, string name, TMP_FontAsset font, string value, float size, float x0, float y0, float x1, float y1)
     {
-        var text = Child(parent, name, x0, y0, x1, y1).gameObject.AddComponent<TextMeshProUGUI>();
+        var text = Child(parent, name, x0, y0, x1, y1).gameObject.AddComponent<KoreanReadableText>();
         if (font != null) text.font = font;
-        text.text = value; text.fontSize = size; text.alignment = TextAlignmentOptions.Center; text.raycastTarget = false;
+        MaterText.Set(text, value); text.fontSize = size; text.alignment = TextAlignmentOptions.Center; text.raycastTarget = false;
         return text;
     }
 
-    private static Texture2D SpinnerTexture()
+    public static string DestinationName(string sceneName)
     {
-        const int size = 128;
-        var tex = new Texture2D(size, size, TextureFormat.RGBA32, false) { name = "Loading spinner", wrapMode = TextureWrapMode.Clamp };
-        var pixels = new Color32[size * size];
-        for (int y = 0; y < size; y++)
-            for (int x = 0; x < size; x++)
-            {
-                float dx = (x + .5f) / size - .5f, dy = (y + .5f) / size - .5f;
-                float r = Mathf.Sqrt(dx * dx + dy * dy);
-                float angle = (Mathf.Atan2(dy, dx) / (2 * Mathf.PI) + 1f) % 1f;
-                float band = Mathf.Clamp01(1f - Mathf.Abs(r - .38f) / .07f);
-                byte a = (byte)(255 * Mathf.Clamp01(band * 2f) * Mathf.Lerp(.15f, 1f, angle));
-                pixels[y * size + x] = new Color32(255, 214, 70, a);
-            }
-        tex.SetPixels32(pixels); tex.Apply(false, true);
-        return tex;
+        switch(sceneName)
+        {
+            case "HighWay": return "고속도로";
+            case "RestStop": return "휴게소";
+            case "Jamsil": return "도심";
+            case "ShoeTower": return "신발 타워";
+            default: return "노량진 수산시장";
+        }
     }
 
     private IEnumerator Load(string sceneName, System.Action beforeLoad)
     {
         loading = true;
-        tip.text = NextTip();
+        try
+        {
+        MaterText.Set(destination,DestinationName(sceneName));
+        FullUIFlowPresentation.LoadingDestination(transform,destination,sceneName);
+        int chapter=sceneName=="HighWay"?2:sceneName=="RestStop"?3:sceneName=="Jamsil"?4:sceneName=="ShoeTower"?5:1;
+        bool first=(AccountLocalStore.Ledger?.Current.progress.runs??0)==0&&PlayerPrefs.GetInt("chapter_unlocked",1)<=1;
+        tipPool=LoadingTipSelector.Eligible(MaterText.LoadingTips,chapter,first,EndlessRun.Active);ChooseTip();
         gameObject.SetActive(true);
         group.alpha = 1; group.blocksRaycasts = true;
         yield return null; // let the overlay render before the synchronous part of the load
         yield return new WaitForEndOfFrame();
         beforeLoad?.Invoke();
+        // The blocking overlay owns this scene transition. Await cleanup here so
+        // its work has finished before the destination can start a run.
+        if (Application.platform == RuntimePlatform.Android && !TimeManager.isGameRunning)
+        {
+            ReleasingSceneAssets=true;
+            yield return Resources.UnloadUnusedAssets();
+            ReleasingSceneAssets=false;
+        }
         var op = SceneManager.LoadSceneAsync(sceneName, LoadSceneMode.Single);
         if (op != null) while (!op.isDone) yield return null;
         // Keep the world covered until the new scene has started and drawn a frame.
         yield return null;
         yield return new WaitForEndOfFrame();
         yield return null;
-        loading = false;
-        gameObject.SetActive(false);
+        }
+        finally
+        {
+            // A failed load must release the overlay so its caller can retry.
+            // Callers retain their own progression/persistence barrier until success.
+            loading = false;
+            ReleasingSceneAssets=false;
+            if (this != null) gameObject.SetActive(false);
+        }
     }
 
     private void Update()
     {
-        if (spinner != null) spinner.Rotate(0, 0, -300f * Time.unscaledDeltaTime);
+        if(loading&&Time.unscaledTime>=nextTipAt)ChooseTip();
+        if (shoe != null) shoe.anchoredPosition=new Vector2(0,Mathf.Sin(Time.unscaledTime*3.2f)*7);
+        if (steps != null)
+            for(int i=0;i<steps.Length;i++)
+                steps[i].color=FullUIFlowPresentation.LoadingStepColor(.25f+.75f*Mathf.Pow((Mathf.Sin(Time.unscaledTime*4-i*.85f)+1)*.5f,2));
     }
 }

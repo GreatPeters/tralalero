@@ -8,8 +8,19 @@ namespace IndianOceanAssets.ShooterSurvival
         BulletPooler bulletPooler;
         Transform projectileRoot;
         PlayerScript routeOwner;
+        // Damage attribution survives pooling until the next launch: Unity may
+        // dispatch the enemy callback after the projectile callback disabled us.
+        PlayerScript damageOwner;
+        int damageRunVersion;
+        bool directPlayerShot, lifestealAtLaunch;
+        float maxHealthDamagePercentAtLaunch;
+        readonly HashSet<int> combatTargets = new();
+        readonly HashSet<int> healedTargets = new();
         Vector3 direction;
         float elapsedDuration;
+        float launchRangeMultiplier = 1f;
+        public float LaunchRangeMultiplier => launchRangeMultiplier;
+        public float FlightDuration => Mathf.Max(MinimumMissileDuration, CurrentMissileDuration * launchRangeMultiplier);
         bool returnedToPool;
         HighwayProjectilePath roadFlight;
         Chapter45Director chapterOwner;
@@ -18,7 +29,11 @@ namespace IndianOceanAssets.ShooterSurvival
         bool chapterRetired;
         bool checkChapterEnemyOverlap;
         private static Collider[] chapterOverlapColliders = new Collider[16];
+        public Vector3 LaunchPosition { get; private set; }
+        public PlayerScript DirectPlayerOwner => directPlayerShot && damageOwner != null
+            && damageOwner.CombatGrowth.RunVersion == damageRunVersion ? damageOwner : null;
         public float LaunchDamage { get; private set; }
+        public bool IsCriticalShot { get; private set; }
         public bool HasDamagePayload { get; private set; }
         public BulletKind ProjectileKind { get; set; }
 
@@ -69,15 +84,23 @@ namespace IndianOceanAssets.ShooterSurvival
             roadFlight = default;
         }
 
+        // The owning pool binds every instance before its first activation.
+        // A physics contact can arrive before this component's first Start.
+        internal void BindPool(BulletPooler owner)
+        {
+            bulletPooler = owner;
+        }
+
         private void Start()
         {
-            bulletPooler = FindFirstObjectByType<BulletPooler>();
+            // Retain discovery for legacy non-pooled instances only.
+            if (bulletPooler == null) bulletPooler = FindFirstObjectByType<BulletPooler>();
         }
 
         private void FixedUpdate()
         {
             if (returnedToPool) return;
-            float remainingDuration = Mathf.Max(0f, CurrentMissileDuration - elapsedDuration);
+            float remainingDuration = Mathf.Max(0f, FlightDuration - elapsedDuration);
             float deltaSeconds = Mathf.Min(GetSimulationDeltaTime(), remainingDuration);
             Transform movingTransform = GetProjectileTransform();
             if (deltaSeconds <= 0f) checkChapterEnemyOverlap = true;
@@ -90,13 +113,37 @@ namespace IndianOceanAssets.ShooterSurvival
                     if (HitOverlappingChapterEnemy(movingTransform.position)) return;
                 }
             }
+            var previousFlightPosition = movingTransform.position;
             if (roadFlight.IsActive)
             {
                 movingTransform.position = roadFlight.Advance(baseMissileSpeed * deltaSeconds, out var rotation);
                 movingTransform.rotation = rotation * movingTransform.rotation;
             }
             else movingTransform.position += direction * baseMissileSpeed * deltaSeconds;
+            if (deltaSeconds > 0f && HitRevisionSweep(previousFlightPosition, movingTransform.position)) return;
             AdvanceLifetime(deltaSeconds);
+        }
+
+        private bool HitRevisionSweep(Vector3 from, Vector3 to)
+        {
+            if (!TimeManager.isGameRunning || GameSpeed.ModalPaused || routeOwner == null) return false;
+            var delta=to-from;float nearest=delta.magnitude;HighwayRevisionMover target=null;
+            var ray=new Ray(from,delta.normalized);
+            var swept=new Bounds(from,Vector3.zero);
+            swept.Encapsulate(to);
+            swept.Expand(.0021f); // Includes the original 0.001 m start-inside tolerance.
+            foreach(var mover in HighwayRevisionMover.Active)
+            {
+                if(!mover||!mover.IsProjectileTarget||mover.Health<=0||mover.gameObject.scene!=gameObject.scene)continue;
+                var collider=mover.ProjectileCollider;
+                if(!collider||!collider.enabled||!swept.Intersects(collider.bounds)||!CanHitTarget(mover.transform))continue;
+                float distance=float.PositiveInfinity;
+                if((collider.ClosestPoint(from)-from).sqrMagnitude<.000001f)distance=0;
+                else if(delta.sqrMagnitude>.000001f&&collider.Raycast(ray,out var hit,nearest))distance=hit.distance;
+                if(distance<=nearest){nearest=distance;target=mover;}
+            }
+            if(!target||!target.ReceiveProjectile(this))return false;
+            ReturnToPool();return true;
         }
 
         // A late lane change can place the mouth inside a still-closed panel.
@@ -108,9 +155,10 @@ namespace IndianOceanAssets.ShooterSurvival
                 return false;
             foreach (var target in chapterOwner.targets)
             {
-                if (target == null || !target.Alive || !target.Eligible || !CanHitTarget(target.transform)) continue;
+                if (target == null || !target.Alive || !target.Eligible) continue;
                 var hit = target.hitCollider;
                 if (hit == null || !hit.enabled || !hit.gameObject.activeInHierarchy) continue;
+                if (hit.bounds.SqrDistance(position) > .000000011f || !CanHitTarget(target.transform)) continue;
                 if ((hit.ClosestPoint(position) - position).sqrMagnitude > .00000001f) continue;
                 if (!target.ReceiveProjectile(this)) continue;
                 ReturnToPool();
@@ -151,17 +199,52 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void SetDirection(Vector3 dir)
         {
-            SetDirection(dir, null);
+            ConfigureLaunch(dir, null, 0f, false, false, 1f);
         }
 
         public void SetDirection(Vector3 dir, PlayerScript owner)
         {
+            ConfigureLaunch(dir, owner, owner != null ? owner.ResolvedAttackDamage : 0f, owner != null, owner != null, 1f);
+        }
+
+        public void SetDirection(Vector3 dir, PlayerScript owner, float damage)
+        {
+            ConfigureLaunch(dir, owner, damage, true, owner != null, 1f);
+        }
+
+        public void SetDirection(Vector3 dir, PlayerScript owner, float damage, bool firedByPlayer)
+        {
+            ConfigureLaunch(dir, owner, damage, true, firedByPlayer, 1f);
+        }
+
+        public void SetDirection(Vector3 dir, PlayerScript owner, float damage, bool firedByPlayer, float rangeMultiplier)
+        {
+            ConfigureLaunch(dir, owner, damage, true, firedByPlayer, rangeMultiplier);
+        }
+
+        // Resolve the final owner, explicit damage and helper flag before rolling.
+        // The payload survives pool return for paired physics callbacks, and resets here.
+        void ConfigureLaunch(Vector3 dir, PlayerScript owner, float damage, bool hasPayload, bool firedByPlayer, float rangeMultiplier)
+        {
+            LaunchPosition = GetProjectileTransform().position;
             ProjectileKind = BulletKind.Water;
-            HasDamagePayload = owner != null;
-            LaunchDamage = owner != null ? owner.ResolvedAttackDamage : 0f;
+            HasDamagePayload = hasPayload;
+            directPlayerShot = owner != null && firedByPlayer;
+            IsCriticalShot = directPlayerShot && CriticalStrike.RollEquipped(CriticalStrike.ChancePercent(UpgradeStatManager.S), Random.value);
+            LaunchDamage = CriticalStrike.DamageEquipped(damage, CriticalStrike.BonusDamagePercent(UpgradeStatManager.S), IsCriticalShot);
             direction = dir;
             projectileRoot = transform.root;
             routeOwner = owner;
+            damageOwner = owner;
+            damageRunVersion = owner != null ? owner.CombatGrowth.RunVersion : -1;
+            float percent = UpgradeStatManager.S != null
+                ? UpgradeStatManager.S.GetPercentStat(UpgradeStatManager.UpgradeType.MAX_HEALTH_DAMAGE) : 0f;
+            maxHealthDamagePercentAtLaunch = owner != null && !float.IsNaN(percent) && !float.IsInfinity(percent)
+                ? Mathf.Clamp(percent, 0f, UpgradeTables.MaxShatterPercent) : 0f;
+            lifestealAtLaunch = owner != null && owner.CombatGrowth.Selected == RunCombatGrowth.Kind.Lifesteal;
+            equipmentHealAtLaunch = directPlayerShot ? owner.EquipmentHitHeal : 0f;
+            combatTargets.Clear();
+            healedTargets.Clear();
             chapterOwner = Chapter45Director.For(owner);
             launchDeck = chapterOwner != null ? chapterOwner.CurrentFloor : -1;
             launchFloorHeight = owner != null ? owner.transform.position.y : 0;
@@ -172,15 +255,40 @@ namespace IndianOceanAssets.ShooterSurvival
                 ? new HighwayProjectilePath(road, road.Distance, road.OnBypass, projectileRoot.position, dir)
                 : default;
             elapsedDuration = 0f;
+            // Helpers share route ownership but retain their existing range.
+            launchRangeMultiplier = directPlayerShot && !float.IsNaN(rangeMultiplier) &&
+                !float.IsInfinity(rangeMultiplier) && rangeMultiplier > 0f ? rangeMultiplier : 1f;
             returnedToPool = false;
             ActiveProjectiles.Add(this);
         }
 
-        public void SetDirection(Vector3 dir, PlayerScript owner, float damage)
+        private float equipmentHealAtLaunch;
+
+        public bool TryClaimCombatHit(Component target)
         {
-            SetDirection(dir, owner);
-            HasDamagePayload = true;
-            LaunchDamage = float.IsNaN(damage) || float.IsInfinity(damage) ? 0f : Mathf.Max(0f, damage);
+            return target != null && CanHitTarget(target.transform) && combatTargets.Add(target.GetInstanceID());
+        }
+
+        // Called only by a claimed direct enemy hit. Preserve the launch value
+        // through OnDisable because the paired physics callback can arrive later.
+        public float MaxHealthBonusDamage(float maximumHealth)
+        {
+            if (DirectPlayerOwner == null || maximumHealth <= 0f ||
+                float.IsNaN(maximumHealth) || float.IsInfinity(maximumHealth)) return 0f;
+            return maximumHealth * (maxHealthDamagePercentAtLaunch / 100f);
+        }
+
+        public float ReportEnemyDamage(Component target, float appliedDamage)
+        {
+            if (target == null || !directPlayerShot || damageOwner == null ||
+                damageOwner.CombatGrowth.RunVersion != damageRunVersion || appliedDamage <= 0f ||
+                float.IsNaN(appliedDamage) || float.IsInfinity(appliedDamage) ||
+                !CanHitTarget(target.transform) || !healedTargets.Add(target.GetInstanceID())) return 0f;
+            // No time gate: distinct valid enemy hits in the same frame each heal one HP.
+            float requested = (lifestealAtLaunch ? 1f : 0f) + equipmentHealAtLaunch;
+            float healed = requested > 0f ? damageOwner.Heal(requested) : 0f;
+            damageOwner.CombatGrowth.RecordValidHit(healed);
+            return healed;
         }
 
         internal static void ApplyRouteTurn(
@@ -221,7 +329,7 @@ namespace IndianOceanAssets.ShooterSurvival
         private void AdvanceLifetime(float deltaSeconds)
         {
             elapsedDuration += Mathf.Max(0f, deltaSeconds);
-            if (elapsedDuration < CurrentMissileDuration)
+            if (elapsedDuration < FlightDuration)
                 return;
 
             ReturnToPool();
@@ -230,6 +338,13 @@ namespace IndianOceanAssets.ShooterSurvival
         private void OnTriggerEnter(Collider other)
         {
             if (returnedToPool || !CanHitTarget(other.transform)) return;
+            var revisionTarget = other.GetComponentInParent<HighwayRevisionMover>();
+            if (revisionTarget != null && revisionTarget.IsProjectileTarget)
+            {
+                revisionTarget.ReceiveProjectile(this);
+                ReturnToPool();
+                return;
+            }
             var laterTarget = other.GetComponentInParent<Chapter45Target>();
             if (laterTarget != null && laterTarget.ReceiveProjectile(this))
             {
@@ -308,6 +423,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public static void AddMissileDurationPercent(float percentValue)
         {
+            if (EndlessRun.Active) return;
             runDurationPercentBonus += percentValue;
         }
 

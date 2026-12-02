@@ -6,6 +6,11 @@ using UnityEngine.UI;
 
 public sealed class CosmeticShopUI : MonoBehaviour
 {
+    static readonly HashSet<CosmeticShopUI> openShops = new();
+    internal static bool IsOpen => openShops.Count != 0;
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void ResetOpenShops() => openShops.Clear();
+
     public CosmeticVisualCatalog visuals;
     public CosmeticPreview preview;
     public Transform itemsRoot;
@@ -29,6 +34,11 @@ public sealed class CosmeticShopUI : MonoBehaviour
     private MoneyScript wallet;
     private float entrance;
     private CanvasGroup fade;
+    private TMP_Text fittedSelectionName;
+
+    internal IReadOnlyDictionary<string,GameObject> DisplayCards => cards;
+    internal string DisplaySelectedId => selected;
+    internal CosmeticSlot DisplaySlot => slot;
 
     private void Awake()
     {
@@ -40,18 +50,23 @@ public sealed class CosmeticShopUI : MonoBehaviour
     private void OnEnable()
     {
         if (!Application.isPlaying) return;
+        openShops.Add(this);
+        CasualPopupPresentation.Cosmetics(this);
         selected=null;
-        if(statusText!=null)statusText.text="";
+        if(statusText!=null)MaterText.Set(statusText, "");
         var layer = GetComponent<Canvas>();
         if (layer != null) { layer.overrideSorting = true; layer.sortingOrder = 110; }
         CosmeticService.Changed += MarkDirty; wallet = MoneyScript.S;
+        MaterText.Changed += MarkDirty;
         if (wallet != null) wallet.onChanged += MarkDirty;
         dirty = true;
         entrance = 0f; fade = GetComponent<CanvasGroup>();
     }
     private void OnDisable()
     {
+        openShops.Remove(this);
         CosmeticService.Changed -= MarkDirty;
+        MaterText.Changed -= MarkDirty;
         if (wallet != null) wallet.onChanged -= MarkDirty;
     }
     private void LateUpdate()
@@ -61,8 +76,8 @@ public sealed class CosmeticShopUI : MonoBehaviour
         if (dirty) { dirty = false; Refresh(); }
     }
     private void MarkDirty() => dirty = true;
-    public void SelectSlot(CosmeticSlot value) { if(slot==value)return; GameAudioService.Play(GameSound.Tab); slot = value; selected = null; statusText.text = ""; dirty = true; }
-    public void SelectItem(string id) { selected = id; statusText.text = ""; dirty = true; }
+    public void SelectSlot(CosmeticSlot value) { if(slot==value)return; GameAudioService.Play(GameSound.Tab); slot = value; selected = null; MaterText.Set(statusText, ""); dirty = true; }
+    public void SelectItem(string id) { selected = id; MaterText.Set(statusText, ""); dirty = true; }
     public void Open()
     {
         if (IndianOceanAssets.ShooterSurvival.TimeManager.isGameRunning) return;
@@ -82,11 +97,11 @@ public sealed class CosmeticShopUI : MonoBehaviour
         if (inventory == null || selected == null) return;
         var result = inventory.PurchaseOrEquip(selected);
         GameAudioService.Play(result == CosmeticPurchaseResult.Purchased ? GameSound.Upgrade : result == CosmeticPurchaseResult.Equipped ? GameSound.Equip : GameSound.Denied);
-        statusText.text = result switch {
+        MaterText.Set(statusText, result switch {
             CosmeticPurchaseResult.Purchased => "구매하고 착용했습니다.",
             CosmeticPurchaseResult.Equipped => "착용했습니다.",
             CosmeticPurchaseResult.InsufficientFunds => "보석이 부족합니다.",
-            _ => "잠시 후 다시 시도해 주세요." };
+            _ => "잠시 후 다시 시도해 주세요." });
         if(result==CosmeticPurchaseResult.InsufficientFunds && messagePanel!=null)
         {
             int price=inventory.Find(selected).price;
@@ -99,9 +114,14 @@ public sealed class CosmeticShopUI : MonoBehaviour
     {
         var theme = GameUITheme.Current;
         var inventory = CosmeticService.Current;
-        if (inventory == null) { detailText.text = "상점 데이터를 읽을 수 없습니다."; actionButton.interactable = false; return; }
-        if (coinBalance != null) coinBalance.text = (MoneyScript.S != null ? MoneyScript.S.Coin : 0).ToString("N0");
-        if (jewelBalance != null) jewelBalance.text = (MoneyScript.S != null ? MoneyScript.S.Jewel : 0).ToString("N0");
+        if (inventory == null) { MaterText.Set(detailText, "상점 데이터를 읽을 수 없습니다."); actionButton.interactable = false; return; }
+        if (referencePresentation && selectionName != fittedSelectionName)
+        {
+            FitLocalizedSingleLine(selectionName, 18f);
+            fittedSelectionName = selectionName;
+        }
+        if (coinBalance != null) MaterText.Set(coinBalance, (MoneyScript.S != null ? MoneyScript.S.Coin : 0).ToString("N0"));
+        if (jewelBalance != null) MaterText.Set(jewelBalance, (MoneyScript.S != null ? MoneyScript.S.Jewel : 0).ToString("N0"));
         if (inventory.Find(selected)?.slot != slot) selected = inventory.Equipped(slot).id;
         bool rebuild = builtSlot != slot || cards.Count == 0 || !ReferenceEquals(builtInventory,inventory);
         if (rebuild)
@@ -116,15 +136,21 @@ public sealed class CosmeticShopUI : MonoBehaviour
             if (!cards.TryGetValue(row.id, out var go))
             {
                 go = Instantiate(itemTemplate, itemsRoot, false); go.name = row.id; go.SetActive(true); cards.Add(row.id, go);
+                if (referencePresentation)
+                {
+                    FitLocalizedSingleLine(go.transform.Find("Name")?.GetComponent<TMP_Text>(), 32f);
+                    FitLocalizedSingleLine(go.transform.Find("Effect")?.GetComponent<TMP_Text>(), 18f);
+                    FitLocalizedSingleLine(go.transform.Find("State")?.GetComponent<TMP_Text>(), 18f);
+                }
                 string id = row.id; go.GetComponent<Button>().onClick.AddListener(() => SelectItem(id));
             }
-            go.transform.Find("Name").GetComponent<TMP_Text>().text = row.name;
+            MaterText.Set(go.transform.Find("Name").GetComponent<TMP_Text>(), DisplayName(row));
             bool equipped = inventory.Equipped(slot).id == row.id;
-            go.transform.Find("State").GetComponent<TMP_Text>().text = equipped ? "장착 중" : inventory.Owns(row.id) ? "보유 중" : $"{row.price:N0}";
+            MaterText.Set(go.transform.Find("State").GetComponent<TMP_Text>(), equipped ? "장착 중" : inventory.Owns(row.id) ? "보유 중" : $"{row.price:N0}");
             var priceIcon = go.transform.Find("CurrencyIcon")?.GetComponent<Image>();
             if (priceIcon != null) { priceIcon.sprite = jewelIcon; priceIcon.gameObject.SetActive(!inventory.Owns(row.id)); }
             var effectLabel = go.transform.Find("Effect")?.GetComponent<TMP_Text>();
-            if (effectLabel != null) effectLabel.text = EquipmentRunEffects.Describe(row);
+            if (effectLabel != null) { if (KoreanConceptStyle.Active) MaterText.SetUserText(effectLabel, "장착 시) " + EquipmentRunEffects.Describe(row)); else MaterText.Set(effectLabel, EquipmentRunEffects.Describe(row)); }
             var image = go.transform.Find("Icon").GetComponent<Image>();
             var entry = visuals.Find(row.visualKey);
             image.sprite = referencePresentation ? fittedCardIcons.FirstOrDefault(icon=>icon!=null&&icon.name=="ShopIcon_"+row.visualKey)??entry?.icon : entry?.icon;
@@ -134,6 +160,8 @@ public sealed class CosmeticShopUI : MonoBehaviour
                 : lightCards
                 ? row.id == selected ? new Color(.80f,.93f,.92f) : new Color(.94f,.94f,.90f)
                 : row.id == selected ? new Color(.14f, .28f, .34f) : new Color(.065f, .13f, .18f);
+            if (!FullUIHybridArt.Apply(go.GetComponent<Image>(), row.id == selected ? "item-selected" : "item-card"))
+                CasualPopupArt.Apply(go.GetComponent<Image>(),"content-card");
             var marker = go.transform.Find("Selected");
             if (marker != null) marker.gameObject.SetActive(row.id == selected);
             if(referencePresentation)
@@ -153,14 +181,14 @@ public sealed class CosmeticShopUI : MonoBehaviour
             if(scroll!=null) { scroll.StopMovement(); scroll.verticalNormalizedPosition=1; }
         }
         var item = inventory.Find(selected);
-        if (selectionName != null) selectionName.text = referencePresentation
-            ? inventory.Equipped(slot).id == selected ? "현재 착용 중" : "미리보기" : item.name;
+        if (selectionName != null) MaterText.Set(selectionName, referencePresentation
+            ? inventory.Equipped(slot).id == selected ? "현재 착용 중" : "미리보기" : DisplayName(item));
         string detailColor = theme != null ? ColorUtility.ToHtmlStringRGB(theme.ink) : "9DE8FF";
-        detailText.text = item.description + "\n<color=#" + detailColor + ">" + EquipmentRunEffects.Describe(item) + "</color>";
+        MaterText.Set(detailText, DisplayDescription(item) + "\n<color=#" + detailColor + ">" + EquipmentRunEffects.Describe(item) + "</color>");
         bool wearing = inventory.Equipped(slot).id == selected;
         bool owned=inventory.Owns(selected);
         bool affordable=MoneyScript.S!=null && MoneyScript.S.Jewel>=item.price;
-        actionText.text = wearing ? "장착 중" : owned ? "장착" : $"구매   {item.price:N0}";
+        MaterText.Set(actionText, wearing ? "장착 중" : owned ? "장착" : $"구매   {item.price:N0}");
         if (actionCurrencyIcon != null) { actionCurrencyIcon.sprite = jewelIcon; actionCurrencyIcon.gameObject.SetActive(!inventory.Owns(selected)); }
         actionButton.interactable = !wearing && (owned || affordable || messagePanel!=null);
         var disabledFill=actionButton.transform.Find("DisabledFill");
@@ -184,27 +212,31 @@ public sealed class CosmeticShopUI : MonoBehaviour
         if (slot == CosmeticSlot.Shoes) shoes = item.visualKey;
         if (slot == CosmeticSlot.Hat) hat = item.visualKey;
         preview.Show(skin, shoes, hat);
+        if (!FullUIHybridArt.Bind(actionButton,true)) CasualPopupArt.Bind(actionButton,true);
+        if(disabledFill!=null)disabledFill.gameObject.SetActive(false);
         SetTabColor(skinTab, slot == CosmeticSlot.Skin); SetTabColor(shoesTab, slot == CosmeticSlot.Shoes); SetTabColor(hatTab, slot == CosmeticSlot.Hat);
+        FullUICommercePresentation.CosmeticSelection(this, item, owned, wearing, cards, selected);
     }
+    private static bool UsesKoreanNoHatCopy(CosmeticItem item) => item.slot == CosmeticSlot.Hat && item.visualKey == "hat_none" && MaterText.Language.StartsWith("ko", System.StringComparison.OrdinalIgnoreCase);
+    internal static string DisplayName(CosmeticItem item) => UsesKoreanNoHatCopy(item) ? "모자 미착용" : item.name;
+    internal static string DisplayDescription(CosmeticItem item) => UsesKoreanNoHatCopy(item) ? "모자 없이 기본 모습으로 표시됩니다." : item.description;
+
+    // Configure once per existing status field / newly created card. Reading the
+    // authored size here preserves its maximum across locale changes and refreshes.
+    private static void FitLocalizedSingleLine(TMP_Text label, float minimum)
+    {
+        if (label == null) return;
+        float maximum = Mathf.Max(1f, label.fontSize);
+        label.fontSizeMax = maximum;
+        label.fontSizeMin = Mathf.Min(minimum, maximum);
+        label.enableAutoSizing = true;
+        label.textWrappingMode = TextWrappingModes.NoWrap;
+        label.maxVisibleLines = 1;
+        label.overflowMode = TextOverflowModes.Truncate;
+    }
+
     private void SetTabColor(Button tab, bool selected)
     {
-        if (activeTabSprite != null && inactiveTabSprite != null)
-        {
-            var image = tab.targetGraphic as Image;
-            if (image != null) { image.sprite = selected ? activeTabSprite : inactiveTabSprite; image.color = Color.white; }
-            var palette=GameUITheme.Current;
-            tab.GetComponentInChildren<TMP_Text>().color = palette!=null ? (selected?palette.buttonInk:palette.ink) : new Color(.16f,.08f,.025f);
-            return;
-        }
-        var theme = GameUITheme.Current;
-        if (theme != null)
-        {
-            tab.targetGraphic.color = selected ? theme.primary : theme.card;
-            tab.GetComponentInChildren<TMP_Text>().color = selected ? theme.buttonInk : theme.ink;
-            return;
-        }
-        tab.GetComponent<Image>().color = selected ? new Color(.87f,.69f,.38f) : new Color(.075f,.145f,.20f);
-        var label = tab.GetComponentInChildren<TMP_Text>();
-        if (label != null) label.color = selected ? new Color(.035f,.08f,.115f) : new Color(.72f,.80f,.84f);
+        if (!FullUIHybridArt.Tab(tab, selected)) CasualPopupArt.Tab(tab,selected);
     }
 }

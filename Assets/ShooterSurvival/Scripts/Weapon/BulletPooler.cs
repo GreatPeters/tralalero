@@ -21,6 +21,10 @@ namespace IndianOceanAssets.ShooterSurvival
         // 어떤 bullet이 어떤 kind인지 역추적용
         private readonly Dictionary<GameObject, BulletKind> reverse = new Dictionary<GameObject, BulletKind>();
         private readonly HashSet<GameObject> queued = new HashSet<GameObject>();
+        private readonly Dictionary<GameObject,BulletScript> singleProjectiles = new();
+        internal BulletScript Projectile(GameObject root)
+            => singleProjectiles.TryGetValue(root,out var shot) && shot && shot.gameObject.activeInHierarchy
+                ? shot : root.GetComponentInChildren<BulletScript>();
 
         private void Awake()
         {
@@ -40,6 +44,10 @@ namespace IndianOceanAssets.ShooterSurvival
 
             var obj = Instantiate(prefab, transform);
             obj.SetActive(false);
+            var projectiles=obj.GetComponentsInChildren<BulletScript>(true);
+            foreach (var projectile in projectiles)
+                projectile.BindPool(this);
+            if(projectiles.Length==1)singleProjectiles[obj]=projectiles[0];
             reverse[obj] = kind;
             return obj;
         }

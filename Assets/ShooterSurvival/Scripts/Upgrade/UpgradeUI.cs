@@ -1,4 +1,6 @@
 using System.Collections.Generic;
+using System.Globalization;
+using IndianOceanAssets.ShooterSurvival;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -50,10 +52,40 @@ public class UpgradeUI : MonoBehaviour
     private bool hasCachedPriceNormalColor;
     private Color cachedPriceNormalColor;
 
-    private string FormatValue(float value, ValueType valueType)
+    private string FormatValue(float value, ValueType valueType, UpgradeStatManager.UpgradeType type)
     {
-        string number = (value >= 0f ? "+" : "") + value.ToString("0.##");
+        if (type == UpgradeStatManager.UpgradeType.WEAPON_SWITCH_POWER)
+            return "+" + (IndianOceanAssets.ShooterSurvival.PlayerWeaponMode.BaseBoostPercent + value).ToString("0") + "%";
+        if (type == UpgradeStatManager.UpgradeType.ROUTE_PREPARATION)
+            return (value > 0f ? "-" : "") + value.ToString("0") + "%";
+        if (type == UpgradeStatManager.UpgradeType.CRITICAL_CHANCE)
+            return Mathf.Clamp(IndianOceanAssets.ShooterSurvival.CriticalStrike.BaseChancePercent + value,
+                IndianOceanAssets.ShooterSurvival.CriticalStrike.BaseChancePercent,
+                IndianOceanAssets.ShooterSurvival.CriticalStrike.MaxChancePercent).ToString("#,0.##") + "%";
+        if (type == UpgradeStatManager.UpgradeType.CRITICAL_DAMAGE)
+            value = Mathf.Clamp(IndianOceanAssets.ShooterSurvival.CriticalStrike.BaseBonusDamagePercent + value,
+                IndianOceanAssets.ShooterSurvival.CriticalStrike.BaseBonusDamagePercent,
+                IndianOceanAssets.ShooterSurvival.CriticalStrike.MaxBonusDamagePercent);
+        string number = (value >= 0f ? "+" : "") + value.ToString("#,0.##");
         return valueType == ValueType.Percent ? $"{number}%" : number;
+    }
+
+    private void SetUpgradeValue(TMP_Text target, float value, ValueType valueType, UpgradeStatManager.UpgradeType upgradeType)
+    {
+        if (upgradeType == UpgradeStatManager.UpgradeType.WEAPON_SWITCH_COOLDOWN ||
+            upgradeType == UpgradeStatManager.UpgradeType.WEAPON_SWITCH_DURATION)
+        {
+            float seconds = upgradeType == UpgradeStatManager.UpgradeType.WEAPON_SWITCH_COOLDOWN
+                ? PlayerWeaponMode.CooldownSeconds(value) : PlayerWeaponMode.BaseBoostSeconds + value;
+            MaterText.SetFormat(target, "{0}초", seconds.ToString("0.##", CultureInfo.InvariantCulture));
+            return;
+        }
+        string display = FormatValue(value, valueType, upgradeType);
+        // Numeric-only labels normally skip localization bindings. Preparation needs
+        // explicit glyph fallback for the leading ASCII hyphen on the small SDF values.
+        if (upgradeType == UpgradeStatManager.UpgradeType.ROUTE_PREPARATION)
+            MaterText.SetUserText(target, display);
+        else MaterText.Set(target, display);
     }
 
     private string FormatNameWithLevel(string itemName, int currentLevel)
@@ -72,17 +104,32 @@ public class UpgradeUI : MonoBehaviour
             : row.item;
     }
 
+    private void SetName(UpgradeRow row, bool cardLayout)
+    {
+        string title = GetDisplayName(row);
+        if (!string.IsNullOrEmpty(row.nameTextId))
+            MaterText.SetId(nameText, row.nameTextId, title, !cardLayout && level > 0 ? $" ({level})" : "");
+        else
+            MaterText.Set(nameText, cardLayout ? title : FormatNameWithLevel(title, level));
+    }
+
+    internal static void SetDescription(TMP_Text target, UpgradeRow row)
+    {
+        if (!string.IsNullOrEmpty(row.effectTextId))
+            MaterText.SetId(target, row.effectTextId, row.note);
+        else
+            MaterText.Set(target, GetDescription(row));
+    }
+
     private static string GetDescription(UpgradeRow row)
     {
         if (row.type == UpgradeStatManager.MissileDurationUpgradeType)
             return MissileDurationDescription;
-
         return string.IsNullOrWhiteSpace(row.note) ? row.item : row.note;
     }
 
     void Awake()
     {
-        SyncUpgradeIdFromSiblingOrder();
         AutoBindReferences();
 
         if (buyButton != null)
@@ -91,7 +138,6 @@ public class UpgradeUI : MonoBehaviour
 
     void Start()
     {
-        SyncUpgradeIdFromSiblingOrder();
         AutoBindReferences();
         Load();
         SyncCurrentLevelStat();
@@ -100,12 +146,17 @@ public class UpgradeUI : MonoBehaviour
 
     void OnValidate()
     {
-        SyncUpgradeIdFromSiblingOrder();
         AutoBindReferences();
     }
 
     void OnEnable()
     {
+        // Retain authored IDs even when retired cards are hidden or reordered.
+        if (UpgradeTables.IsRetiredUpgradeId(upgradeId))
+        {
+            gameObject.SetActive(false);
+            return;
+        }
         if (MoneyScript.S != null)
             MoneyScript.S.onChanged += Refresh;
     }
@@ -129,7 +180,7 @@ public class UpgradeUI : MonoBehaviour
         CachePriceNormalColor();
 
         if (!useCardV2Layout && levelText != null)
-            levelText.text = "Lv " + level;
+            MaterText.Set(levelText, "Lv " + level);
 
         if (!UpgradeTables.TryGet(upgradeId, level + 1, out var next))
         {
@@ -138,11 +189,11 @@ public class UpgradeUI : MonoBehaviour
             ApplyMaxTexts(useCardV2Layout, currentRow);
 
             if (descriptionText != null)
-                descriptionText.text = string.Empty;
+                MaterText.Set(descriptionText, string.Empty);
 
             if (priceText != null)
             {
-                priceText.text = "-";
+                MaterText.Set(priceText, "-");
                 priceText.color = priceLockedColor;
             }
 
@@ -166,7 +217,7 @@ public class UpgradeUI : MonoBehaviour
 
             if (priceText != null)
             {
-                priceText.text = next.price.ToString();
+                MaterText.Set(priceText, next.price.ToString("N0"));
                 priceText.color = priceLockedColor;
             }
 
@@ -177,7 +228,7 @@ public class UpgradeUI : MonoBehaviour
         ApplyTexts(currentRow, next, currentValue, useCardV2Layout);
 
         if (priceText != null)
-            priceText.text = next.price.ToString();
+            MaterText.Set(priceText, next.price.ToString("N0"));
 
         bool enoughMoney = HasEnoughMoney(next);
 
@@ -190,14 +241,14 @@ public class UpgradeUI : MonoBehaviour
     void ApplyMaxTexts(bool useCardV2Layout, UpgradeRow currentRow)
     {
         if (nameText != null)
-            nameText.text = useCardV2Layout ? GetDisplayName(currentRow) : FormatNameWithLevel(GetDisplayName(currentRow), level);
+            SetName(currentRow, useCardV2Layout);
 
-        if (useCardV2Layout && levelText != null) levelText.text = $"레벨 {level} / {UpgradeTables.MaxLevel(upgradeId)}";
+        if (useCardV2Layout && levelText != null) MaterText.SetFormat(levelText, "레벨 {0} / {1}", string.Format(System.Globalization.CultureInfo.CurrentCulture, "{0}", level), string.Format(System.Globalization.CultureInfo.CurrentCulture, "{0}", UpgradeTables.MaxLevel(upgradeId)));
 
         if (!useCardV2Layout)
         {
             if (valueText != null)
-                valueText.text = "MAX";
+                MaterText.Set(valueText, "MAX");
             return;
         }
 
@@ -205,19 +256,19 @@ public class UpgradeUI : MonoBehaviour
         ValueType currentValueType = currentRow.level > 0 ? currentRow.valueType : ValueType.Value;
 
         if (currentValueText != null)
-            currentValueText.text = FormatValue(currentValue, currentValueType);
+            SetUpgradeValue(currentValueText, currentValue, currentValueType, currentRow.type);
 
         if (nextValueText != null)
-            nextValueText.text = "MAX";
+            MaterText.Set(nextValueText, "MAX");
 
         if (valueText != null && currentValueText == null && nextValueText == null)
-            valueText.text = "MAX";
+            MaterText.Set(valueText, "MAX");
     }
 
     void ApplyTexts(UpgradeRow currentRow, UpgradeRow next, float currentValue, bool useCardV2Layout)
     {
         if (nameText != null)
-            nameText.text = useCardV2Layout ? GetDisplayName(next) : FormatNameWithLevel(GetDisplayName(next), level);
+            SetName(next, useCardV2Layout);
 
         if (useCardV2Layout)
         {
@@ -225,30 +276,30 @@ public class UpgradeUI : MonoBehaviour
             ValueType displayValueType = currentRow.level > 0 ? currentRow.valueType : next.valueType;
 
             if (currentValueText != null)
-                currentValueText.text = FormatValue(displayCurrent, displayValueType);
+                SetUpgradeValue(currentValueText, displayCurrent, displayValueType, next.type);
 
             if (nextValueText != null)
-                nextValueText.text = FormatValue(next.amount, next.valueType);
+                SetUpgradeValue(nextValueText, next.amount, next.valueType, next.type);
 
             if (valueText != null && currentValueText == null && nextValueText == null)
-                valueText.text = FormatValue(displayCurrent, displayValueType);
+                SetUpgradeValue(valueText, displayCurrent, displayValueType, next.type);
 
-            if (descriptionText != null)
-                descriptionText.text = GetDescription(next);
+            if (descriptionText != null && descriptionText != buyLabel)
+                SetDescription(descriptionText, next);
 
             if (levelText != null)
-                levelText.text = $"레벨 {level} / {UpgradeTables.MaxLevel(upgradeId)}";
+                MaterText.SetFormat(levelText, "레벨 {0} / {1}", string.Format(System.Globalization.CultureInfo.CurrentCulture, "{0}", level), string.Format(System.Globalization.CultureInfo.CurrentCulture, "{0}", UpgradeTables.MaxLevel(upgradeId)));
 
             return;
         }
 
         if (valueText != null)
-            valueText.text = FormatValue(currentValue, next.valueType);
+            SetUpgradeValue(valueText, currentValue, next.valueType, next.type);
     }
 
     void SetBuyState(bool canInteract, bool showDim)
     {
-        if (buyLabel != null) buyLabel.text = showDim ? "최대 레벨" : "강화";
+        if (buyLabel != null) MaterText.Set(buyLabel, showDim ? "최대 레벨" : "강화");
         if (buyButton != null)
             buyButton.interactable = canInteract;
 
@@ -261,6 +312,7 @@ public class UpgradeUI : MonoBehaviour
         if (MoneyScript.S == null)
             return false;
 
+        // Rendering/checking affordability must never purchase an upgrade.
         return row.priceType switch
         {
             PriceType.Coin => MoneyScript.S.Coin >= row.price,
@@ -269,18 +321,47 @@ public class UpgradeUI : MonoBehaviour
         };
     }
 
+    public bool InsufficientFunds => !UpgradeTables.IsRetiredUpgradeId(upgradeId) && UpgradeTables.TryGet(upgradeId, level + 1, out var next) && !HasEnoughMoney(next);
     public int UpgradeId => upgradeId;
+
+    internal void ConfigureModeUpgrade(int id, string title, Sprite icon)
+    {
+        if (!ModeUpgradeCards.IsModeUpgrade(id) || icon == null) throw new System.ArgumentException("Approved mode upgrade data required.");
+        ConfigurePermanentUpgrade(id, title, icon);
+    }
+
+    internal void ConfigurePermanentUpgrade(int id, string title, Sprite icon = null, string titleId = null)
+    {
+        if (!UpgradeTables.TryGet(id, 1, out _) || string.IsNullOrWhiteSpace(title))
+            throw new System.ArgumentException("Existing permanent upgrade data required.");
+        upgradeId = id; displayNameOverride = title;
+        if (icon != null) iconOverride = icon;
+        if (nameText != null)
+        {
+            if (!string.IsNullOrEmpty(titleId))
+                MaterText.SetId(nameText, titleId, title);
+            else
+                MaterText.Set(nameText, title);
+        }
+        if (iconImage != null && icon != null) { iconImage.sprite = icon; iconImage.preserveAspect = true; }
+        Load();
+    }
 
     public bool TryBuy()
     {
+        if (UpgradeTables.IsRetiredUpgradeId(upgradeId) || (ReplayFeaturePolicy.SuppressCampaignWrites && !DeviceCheatSession.CanUseTestEconomy)) return false;
         Load();
         int previousLevel = level;
         Buy();
         return level > previousLevel;
     }
 
+    bool purchasing;
     void Buy()
     {
+        if(purchasing)return;purchasing=true;try{
+        if (UpgradeTables.IsRetiredUpgradeId(upgradeId)) return;
+        if (ReplayFeaturePolicy.SuppressCampaignWrites && !DeviceCheatSession.CanUseTestEconomy) return;
         if (!UpgradeTables.TryGet(upgradeId, level + 1, out var next))
             return;
 
@@ -298,7 +379,7 @@ public class UpgradeUI : MonoBehaviour
         if (!Pay(next))
             return;
 
-        level++;
+        level=AccountLocalStore.CanWrite?AccountLocalStore.Ledger.Current.PurchasedLevel("upgrade_lv_"+upgradeId):level+1;
         GameAudioService.Play(GameSound.Upgrade);
         Save();
 
@@ -310,6 +391,7 @@ public class UpgradeUI : MonoBehaviour
             player.RefreshUpgradeStats();
 
         Refresh();
+        }finally{purchasing=false;}
     }
 
     bool Pay(UpgradeRow row)
@@ -317,6 +399,7 @@ public class UpgradeUI : MonoBehaviour
         if (MoneyScript.S == null)
             return false;
 
+        if(AccountLocalStore.CanWrite)return AccountLocalStore.Change(x=>x.PurchaseUpgrade(upgradeId,level));
         return row.priceType switch
         {
             PriceType.Coin => MoneyScript.S.SpendCoin(row.price),
@@ -327,7 +410,7 @@ public class UpgradeUI : MonoBehaviour
 
     void Load()
     {
-        level = PlayerPrefs.GetInt("upgrade_lv_" + upgradeId, 0);
+        level = DeviceCheatSession.ReadTestInt("upgrade_lv_" + upgradeId, AccountLocalStore.PurchasedLevel("upgrade_lv_"+upgradeId,PlayerPrefs.GetInt("upgrade_lv_" + upgradeId, 0)));
     }
 
     void SyncCurrentLevelStat()
@@ -347,16 +430,10 @@ public class UpgradeUI : MonoBehaviour
 
     void Save()
     {
+        if (DeviceCheatSession.TryWriteTestInt("upgrade_lv_" + upgradeId, level)) return;
+        if (ReplayFeaturePolicy.SuppressCampaignWrites) return;
         PlayerPrefs.SetInt("upgrade_lv_" + upgradeId, level);
         PlayerPrefs.Save();
-    }
-
-    void SyncUpgradeIdFromSiblingOrder()
-    {
-        if (transform.parent == null)
-            return;
-
-        upgradeId = transform.GetSiblingIndex() + 1;
     }
 
     LayoutMode ResolveLayoutMode()

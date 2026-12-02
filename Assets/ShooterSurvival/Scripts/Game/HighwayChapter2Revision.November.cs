@@ -12,6 +12,7 @@ public sealed partial class HighwayChapter2Revision
     public const float TunnelVisualFrom=TunnelTo-200f;
     public const float RubbleHealth=15000f, RubbleSeconds=15f, RainSeconds=15f;
     public const float RainAt=1419f, LeftClosureFrom=1251f, LeftClosureTo=1270f;
+    const float BalconyRailFrom=1308f, BalconyRailTo=1422f, BalconyRailInner=5f, BalconyRailOuter=9.5f;
     static readonly float[] RoadsterTriggers={474f,618f,925f,993f};
     public static bool IsRoadsterMeeting(float d)
     {
@@ -21,7 +22,20 @@ public sealed partial class HighwayChapter2Revision
     public static float TunnelCameraWeight(float d)
         => Mathf.SmoothStep(0,1,Mathf.InverseLerp(TunnelVisualFrom-10f,TunnelVisualFrom+10f,d))
          * (1f-Mathf.SmoothStep(0,1,Mathf.InverseLerp(TunnelTo+1f,TunnelTo+12f,d)));
-    static readonly Vector3 MotorcycleFootprint=new(1.30f,2.45f,3.67f);
+    // Wave A fitted this trigger to CruiserRider. Preserve its measured size across visual swaps.
+    static readonly Vector3 MotorcycleColliderSize = new(1.21074748f, 2.45f, 3.132664f);
+    const string CruiserDirectory = "Highway/MeshyCruiser/";
+    // Root-local compressed FBX vertices. Yaw aligns the lower tire centroids,
+    // then pitch levels their contacts. Offsets center the uniformly scaled mesh on the mover.
+    // Front/rear contact XZ coordinates are in metres after this fitting transform.
+    static readonly (string asset, float yaw, float pitch, float scale, Vector3 offset, Vector2 front, Vector2 rear)[] HarleyFits =
+    {
+        ("HarleyAjusshiA", -90.426827f, -2.715099f, 194.17493f, new Vector3(.03448858f, 1.18673084f, -.03422900f), new Vector2(.03588f, 1.35146f), new Vector2(.16884f, -.88526f)),
+        ("HarleyAjusshiB", -25.039524f,   .970305f, 164.97096f, new Vector3(-.01508491f, 1.22810307f, -.00892092f), new Vector2(.14696f, 1.08242f), new Vector2(.15481f, -1.01916f)),
+        ("HarleyAjusshiC", -90.030877f,  -.214709f, 181.40288f, new Vector3(-.00312998f, 1.22013877f,  .02376985f), new Vector2(.00041f, 1.25983f), new Vector2(.03472f, -1.25646f))
+    };
+    const int MotorcycleRows = 6;
+    readonly HighwayRevisionMover[] motorcyclePool = new HighwayRevisionMover[MotorcycleRows * 2];
     static readonly Vector3 BottleSize=new(.33f,.81f,.33f);
     static readonly Vector3 RoadsterSize=new(2.25f,1.35f,4.7f);
     readonly List<Material> novemberMaterials=new();
@@ -35,12 +49,10 @@ public sealed partial class HighwayChapter2Revision
     readonly List<(Canvas canvas,bool enabled)> tunnelMuteCanvases=new();
     bool tunnelMutesActive;
     Transform tunnel, tunnelFire, rainSheet;
-    GameObject approachCanopy;
     readonly HighwayRevisionMover[] tunnelTrafficPool=new HighwayRevisionMover[12];
     const float FireRearStart=6.8f, FireRearEnd=.35f;
     public static float TunnelFireStation(float elapsed)
         => Mathf.Lerp(TunnelStop-FireRearStart,TunnelStop-FireRearEnd,Mathf.Clamp01(elapsed/RubbleSeconds));
-    readonly List<(float at,GameObject panel)> farRoofPanels=new();
     NoryangjinBreakable rubble;
     ParticleSystem rain;
     TMP_Text escapeTime;
@@ -54,12 +66,13 @@ public sealed partial class HighwayChapter2Revision
     Camera tunnelCamera;
     CameraClearFlags oldClear;
     Color oldCameraColor;
-    GameObject roadsterPrefab, cruiserPrefab;
-    Material importedCruiser, tunnelRoofFinish, tunnelPanels, tunnelLight;
+    GameObject roadsterPrefab;
+    Material tunnelRoofFinish, tunnelPanels, tunnelLight;
     readonly List<Mesh> tunnelMeshes=new();
-    static readonly Color TunnelConcrete=new(.48f,.433f,.370f), TunnelPanelColor=new(.81f,.755f,.65f), TunnelWhite=new(1f,.92f,.73f);
+    static readonly Color TunnelConcrete=Color.white, TunnelPanelColor=Color.white, TunnelWhite=new(1f,.98f,.91f);
     readonly Material[] roadsterFinish=new Material[5];
-    BoxCollider rubbleHitbox;
+    public bool RubbleBlocksTraffic=>collapseStarted && rubble && rubble.Alive;
+    internal bool WaitingForRubble=>rubble && (!collapseStarted || rubble.Alive);
     public bool RainActive => rainStarted && rainElapsed<RainSeconds;
     public void EndNovemberEffects()
     {
@@ -74,6 +87,11 @@ public sealed partial class HighwayChapter2Revision
     {var m=Material(color);novemberMaterials.Add(m);return m;}
     void DisposeNovember()
     {
+        foreach(var entry in policeHoodHeights)
+            if(entry.Key){var p=entry.Key.localPosition;p.y=entry.Value;entry.Key.localPosition=p;}
+        policeHoodHeights.Clear();
+        RestoreStaticBackground();
+        DisposeRoadsideScenery();
         MuteDistantRewardLabels(false);
         tunnelMuteRenderers.Clear();tunnelMuteCanvases.Clear();
         RestoreNovemberWeather();
@@ -94,9 +112,8 @@ public sealed partial class HighwayChapter2Revision
         foreach(var m in novemberMaterials)if(m)Destroy(m);
         novemberMaterials.Clear();
         foreach(var mesh in tunnelMeshes)if(mesh)Destroy(mesh);
-        tunnelMeshes.Clear();
-        farRoofPanels.Clear();
-        importedCruiser=null;
+        tunnelMeshes.Clear();trafficConeMesh=petMesh=petHighlight=barrierMesh=null;
+        tunnelCutawayFinishes.Clear();
         System.Array.Clear(roadsterFinish,0,roadsterFinish.Length);
         bottleShell=bottleCap=null;
     }
@@ -112,13 +129,12 @@ public sealed partial class HighwayChapter2Revision
             NovemberMaterial(new Color(.40f,.37f,.32f))};
         tunnel=new GameObject("Guryong tunnel - common route").transform;tunnel.SetParent(root,false);
         Pose(tunnel,TunnelFrom,0,0,false);
-        BuildGuryongLining();
         BuildLook5Road();
         BuildLook5Worksite();
-        for(int i=0;i<13;i++)
+        foreach(var renderer in tunnel.GetComponentsInChildren<MeshRenderer>(true))
         {
-            Surface(tunnel,"Concrete lane barrier",new Vector3(-1.83f,.45f,1.1f+i*5.2f),new Vector3(.34f,.69f,4.6f),seam);
-            Surface(tunnel,"Construction reflector",new Vector3(-1.65f,.65f,1.1f+i*5.2f),new Vector3(.02f,.115f,.57f),warning);
+            renderer.shadowCastingMode=UnityEngine.Rendering.ShadowCastingMode.Off;
+            renderer.receiveShadows=renderer.name=="Tunnel running surface";
         }
         PrepareTunnelFire();
         // Fixed absolute HP, same combat path and comic pause as chapter bosses.
@@ -131,7 +147,7 @@ public sealed partial class HighwayChapter2Revision
             for(int col=0;col<7-row;col++)
             {
                 var b=GameObject.CreatePrimitive(PrimitiveType.Cube);b.name="Broken concrete slab";
-                b.GetComponent<Collider>().enabled=false;b.GetComponent<Renderer>().sharedMaterial=rock[(row+col)%rock.Length];
+                b.GetComponent<Collider>().enabled=false;b.GetComponent<Renderer>().sharedMaterial=(row+col)%4==0?cement:rock[(row+col)%rock.Length];
                 var t=b.transform;t.SetParent(pile.transform,false);
                 float x=(col-(6-row)*.5f)*(1.87f+row*.28f);
                 t.localPosition=new Vector3(x,.42f+row*.9f+(float)rng.NextDouble()*.46f,(float)rng.NextDouble()*1.2f-.6f);
@@ -157,7 +173,7 @@ public sealed partial class HighwayChapter2Revision
         rubble.healthLabelHeight=4.5f;rubble.healthLabelFrontOffset=2f;
         rubble.Bind(null);
         rubble.Broke+=target=>owner.feedback?.Shatter(target.transform.position);
-        rubbleHitbox=pile.transform.Find(NoryangjinBreakable.BlockHitVolumeName).GetComponent<BoxCollider>();
+        var rubbleHitbox=pile.transform.Find(NoryangjinBreakable.BlockHitVolumeName).GetComponent<BoxCollider>();
         rubbleHitbox.size=new Vector3(13.4f,4.2f,3.2f);rubbleHitbox.center=new Vector3(0,2.1f,0);
         var boss=pile.AddComponent<BossCombatant>();
         boss.encounterId="ch2-tunnel-rubble";boss.displayName="터널 돌무더기";boss.revealDistance=24f;boss.projectileWeaknessMultiplier=4.6f;
@@ -185,20 +201,41 @@ public sealed partial class HighwayChapter2Revision
         ImproveWorkCutFaces(rock,seam);
         ImproveFatalPothole(rock,seam);
     }
-    void AddNovemberCruiser(Transform parent)
+    Transform AddNovemberCruiser(Transform parent, ref int variant)
     {
-        if(!cruiserPrefab)cruiserPrefab=Resources.Load<GameObject>("Highway/Nov28/cruiser");
-        if(cruiserPrefab)
+        for (int offset = 0; offset < HarleyFits.Length; offset++)
         {
-            var t=Visual(cruiserPrefab,parent,"Meshy raised-handlebar cruiser",new(4.25f,3.28f,4.02f));
-            var initial=LocalVisualBounds(t,parent);
-            if(initial.size.x>2.43f)t.localScale=new Vector3(t.localScale.x*2.43f/initial.size.x,t.localScale.y,t.localScale.z);
-            CenterAndGround(t,parent);
-            if(!importedCruiser)importedCruiser=ImportedFinish("cruiser-tex",Color.white);
-            foreach(var r in t.GetComponentsInChildren<MeshRenderer>(true)) SetFinish(r,importedCruiser);
+            int candidate = (variant + offset) % HarleyFits.Length;
+            var fit = HarleyFits[candidate];
+            var harley = Resources.Load<GameObject>(CruiserDirectory + fit.asset);
+            if (!harley) continue;
+            variant = candidate; // CreateMover needs this rider's measured tire contacts.
+            var visual = new GameObject("Meshy cruiser rider").transform;
+            visual.SetParent(parent, false);
+            var model = Instantiate(harley, visual, false).transform;
+            model.localRotation = Quaternion.AngleAxis(fit.pitch, Vector3.right) * Quaternion.AngleAxis(fit.yaw, Vector3.up);
+            model.localScale = Vector3.one * fit.scale;
+            model.localPosition = fit.offset;
+            return visual;
         }
-        else {cruiser.AddTo(parent);parent.GetChild(0).localScale*=1.5f;}
+        cruiser ??= new HighwayCruiserVisual();
+        cruiser.AddTo(parent);
+        return null;
     }
+
+    internal static void BindAlbedo(Transform model,string path)
+    {
+        var finish=Resources.Load<Material>(path+"_Body");
+        var atlas=Resources.Load<Texture2D>(path+"_albedo");
+        foreach(var renderer in model.GetComponentsInChildren<MeshRenderer>(true))
+        {
+            var slots=renderer.sharedMaterials;
+            for(int i=0;i<slots.Length;i++)
+                if(!slots[i] || slots[i].mainTexture!=atlas)slots[i]=finish;
+            renderer.sharedMaterials=slots;
+        }
+    }
+
     static void CenterAndGround(Transform graphic,Transform parent)
     {
         var b=LocalVisualBounds(graphic,parent);
@@ -206,11 +243,77 @@ public sealed partial class HighwayChapter2Revision
     }
     Material ImportedFinish(string asset,Color tint)
     {
-        var m=new Material(Shader.Find("Universal Render Pipeline/Lit"));novemberMaterials.Add(m);
+        var preset=Resources.Load<Material>("Highway/TunnelVehiclePaint/Ivory");
+        var m=preset ? new Material(preset) : new Material(Shader.Find("Universal Render Pipeline/Lit"));
+        novemberMaterials.Add(m);
         var tex=Resources.Load<Texture2D>("Highway/Nov28/"+asset);
-        if(tex)m.SetTexture("_BaseMap",tex);
-        m.SetColor("_BaseColor",tint);m.SetFloat("_Smoothness",.34f);
+        m.name="Highway "+asset;
+        m.SetTexture("_BaseMap",tex);
+        m.SetColor("_BaseColor",tint);
+        SetVehicleFinish(m);
+        if(m.HasProperty("_OutlineWidth"))m.SetFloat("_OutlineWidth",.70f);
         return m;
+    }
+    // The traffic pool and scene cars share their paint. Clone once per original atlas/material,
+    // including inactive cars, so their existing palette, texture transforms and lamp slots survive.
+    readonly Dictionary<Material,Material> dayFinishes=new();
+    readonly Dictionary<Renderer,Material[]> dayOriginals=new();
+
+    static void SetVehicleFinish(Material mat)
+    {
+        if(mat.HasProperty("_FlatSpecularSize"))
+        {
+            mat.SetInt("_SpecularEnabled",1);mat.EnableKeyword("DR_SPECULAR_ON");
+            mat.SetColor("_FlatSpecularColor",new Color(.64f,.70f,.74f,.20f));
+            mat.SetFloat("_FlatSpecularSize",.105f);mat.SetFloat("_FlatSpecularEdgeSmoothness",.65f);
+            mat.SetInt("_RimEnabled",1);mat.EnableKeyword("DR_RIM_ON");
+            mat.SetColor("_FlatRimColor",new Color(.66f,.73f,.76f,.13f));
+            mat.SetFloat("_FlatRimSize",.19f);mat.SetFloat("_FlatRimEdgeSmoothness",.55f);
+        }
+        else if(mat.HasProperty("_Smoothness"))
+        {
+            mat.SetFloat("_Smoothness",.38f);
+            if(mat.HasProperty("_Metallic"))mat.SetFloat("_Metallic",.07f);
+        }
+    }
+
+    void PrepareDayPaint()
+    {
+        foreach(var v in owner.Vehicles)
+            if(v.body && v.kind!=HighwayVehicleKind.Tanker && v.body.name!="Speed race roadster shell")Apply(v.body);
+        foreach(var car in owner.oppositeCars)if(car)Apply(car);
+
+        void Apply(Transform body)
+        {
+            foreach(var r in body.GetComponentsInChildren<MeshRenderer>(true))
+            {
+                if(dayOriginals.ContainsKey(r))continue;
+                var slots=r.sharedMaterials;
+                Material[] originals=null;
+                for(int i=0;i<slots.Length;i++)
+                {
+                    var mat=slots[i];
+                    if(!mat || !mat.HasProperty("_FlatSpecularSize") || !mat.HasProperty("_BaseMap") || !mat.GetTexture("_BaseMap"))continue;
+                    if(!dayFinishes.TryGetValue(mat,out var finish))
+                    {
+                        if(dayFinishes.ContainsValue(mat))continue;
+                        finish=new Material(mat){name=mat.name+" (highway daylight)"};
+                        SetVehicleFinish(finish);dayFinishes.Add(mat,finish);
+                    }
+                    originals??=(Material[])slots.Clone();
+                    slots[i]=finish;
+                }
+                if(originals!=null){dayOriginals.Add(r,originals);r.sharedMaterials=slots;}
+            }
+        }
+    }
+
+    void RestoreDayPaint()
+    {
+        foreach(var pair in dayOriginals)if(pair.Key)pair.Key.sharedMaterials=pair.Value;
+        dayOriginals.Clear();
+        foreach(var finish in dayFinishes.Values)if(finish)Destroy(finish);
+        dayFinishes.Clear();
     }
     static void SetFinish(MeshRenderer r,Material m)
     {
@@ -240,6 +343,7 @@ public sealed partial class HighwayChapter2Revision
     void FitRoadster(Transform parent,int index)
     {
         var graphic=parent.Find("Visual");if(!graphic)return;
+        if(!roadsterPrefab && graphic.Find("Low nose"))return;
         CenterAndGround(graphic,parent);
         Color[] colors={new(1f,.24f,.15f),new(.24f,.83f,.98f),new(1f,.73f,.12f),new(.60f,.34f,1f),new(.34f,1f,.59f)};
         if(roadsterPrefab)
@@ -269,18 +373,94 @@ public sealed partial class HighwayChapter2Revision
             bottleShell.SetColor("_BaseColor",new Color(.87f,.95f,.99f,.48f));bottleShell.SetFloat("_Smoothness",.72f);
             bottleCap=NovemberMaterial(new Color(.88f,.94f,.96f));
         }
-        BuildBottleRing(parent,"Clear PET body",.128f,.49f,0,bottleShell);
-        BuildBottleRing(parent,"Clear PET shoulder",.100f,.17f,.29f,bottleShell);
-        BuildBottleRing(parent,"White screw cap",.061f,.083f,.395f,bottleCap);
-        for(int i=0;i<3;i++)BuildBottleRing(parent,"PET reinforcing ring",.133f,.021f,-.167f+i*.085f,bottleShell);
+        if(!petMesh)BuildBottleMeshes();
+        MeshPart(parent,"Clear PET body",petMesh,bottleShell);
+        MeshPart(parent,"PET white reflection",petHighlight,bottleCap);
+        var cap=GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        cap.name="White screw cap";cap.transform.SetParent(parent,false);
+        cap.transform.localPosition=Vector3.up*.395f;cap.transform.localScale=new Vector3(.122f,.0415f,.122f);
+        cap.GetComponent<Collider>().enabled=false;cap.GetComponent<Renderer>().sharedMaterial=bottleCap;
     }
     Material bottleShell,bottleCap;
-    static void BuildBottleRing(Transform parent,string name,float radius,float height,float y,Material material)
+    Mesh petMesh,petHighlight,barrierMesh;
+    Transform MeshPart(Transform parent,string name,Mesh mesh,Material finish)
     {
-        var go=GameObject.CreatePrimitive(PrimitiveType.Cylinder);go.name=name;go.transform.SetParent(parent,false);
-        go.transform.localPosition=new Vector3(0,y,0);go.transform.localScale=new Vector3(radius*2,height*.5f,radius*2);
-        go.GetComponent<Collider>().enabled=false;var r=go.GetComponent<Renderer>();r.sharedMaterial=material;
-        r.shadowCastingMode=UnityEngine.Rendering.ShadowCastingMode.Off;
+        var node=new GameObject(name,typeof(MeshFilter),typeof(MeshRenderer));
+        node.transform.SetParent(parent,false);node.GetComponent<MeshFilter>().sharedMesh=mesh;
+        node.GetComponent<MeshRenderer>().sharedMaterial=finish;return node.transform;
+    }
+    Mesh FinishMesh(string name,List<Vector3> vertices,List<int> triangles)
+    {
+        var mesh=new Mesh{name=name};
+        mesh.SetVertices(vertices);mesh.SetTriangles(triangles,0);mesh.RecalculateNormals();mesh.RecalculateBounds();
+        tunnelMeshes.Add(mesh);return mesh;
+    }
+    void BuildBottleMeshes()
+    {
+        const int sides=24;
+        Vector2[] profile={new(0,-.245f),new(.105f,-.245f),new(.128f,-.218f),
+            new(.128f,-.185f),new(.134f,-.174f),new(.128f,-.16f),new(.128f,-.10f),
+            new(.134f,-.089f),new(.128f,-.075f),new(.128f,-.015f),new(.134f,-.004f),
+            new(.128f,.01f),new(.128f,.213f),new(.117f,.252f),new(.065f,.308f),new(.055f,.33f),new(.055f,.37f)};
+        var v=new List<Vector3>();var tris=new List<int>();
+        Vector3 Point(float angle,float y,float r)=>new(r*Mathf.Cos(angle),y,r*Mathf.Sin(angle));
+        for(int row=0;row<profile.Length;row++)
+        for(int j=0;j<sides;j++)
+        {
+            var ring=profile[row];v.Add(Point(2*Mathf.PI*j/sides,ring.y,ring.x));
+            if(row==0)continue;
+            int a=(row-1)*sides+j,b=(row-1)*sides+(j+1)%sides;
+            tris.AddRange(new[]{a,a+sides,b,b,a+sides,b+sides});
+        }
+        petMesh=FinishMesh("PET lathe",v,tris);
+        v.Clear();tris.Clear();
+        for(int face=0;face<2;face++)
+        for(int i=0;i<=12;i++)
+        {
+            float t=i/12f,angle=.52f+face*Mathf.PI+.38f*t*t;
+            float y=Mathf.Lerp(-.12f,.205f,t),radius=.1295f;
+            for(int n=1;n<profile.Length;n++)
+            {
+                if(y>profile[n].y)continue;
+                radius=Mathf.Lerp(profile[n-1].x,profile[n].x,Mathf.InverseLerp(profile[n-1].y,profile[n].y,y))+.0015f;
+                break;
+            }
+            float width=.02f+.065f*Mathf.Sin(t*Mathf.PI);
+            int k=v.Count;v.Add(Point(angle-width,y,radius));v.Add(Point(angle+width,y,radius));
+            if(i>0)tris.AddRange(new[]{k-2,k,k-1,k-1,k,k+1});
+        }
+        petHighlight=FinishMesh("Curved PET reflection",v,tris);
+    }
+
+    Transform JerseyBarrier(Transform parent,string name,Vector3 size,Material finish)
+    {
+        if(!barrierMesh)
+        {
+            Vector2[] profile={new(-.5f,0),new(.5f,0),new(.5f,.13f),new(.22f,.55f),
+                new(.22f,1),new(-.22f,1),new(-.22f,.55f),new(-.5f,.13f)};
+            var v=new List<Vector3>();var tris=new List<int>();
+            for(int i=0;i<profile.Length;i++)
+            {
+                var a=profile[i];var b=profile[(i+1)%profile.Length];int k=v.Count;
+                v.Add(new(a.x,a.y,-.5f));v.Add(new(b.x,b.y,-.5f));v.Add(new(b.x,b.y,.5f));v.Add(new(a.x,a.y,.5f));
+                tris.AddRange(new[]{k,k+1,k+2,k,k+2,k+3});
+            }
+            for(int side=-1;side<=1;side+=2)
+            {
+                int k=v.Count;v.Add(new(0,.28f,side*.5f));
+                foreach(var p in profile)v.Add(new(p.x,p.y,side*.5f));
+                for(int i=0;i<profile.Length;i++)
+                {
+                    int a=k+1+i,b=k+1+(i+1)%profile.Length;
+                    tris.AddRange(side>0?new[]{k,a,b}:new[]{k,b,a});
+                }
+            }
+            barrierMesh=FinishMesh("Sloped Jersey barrier",v,tris);
+        }
+        var block=MeshPart(parent,name,barrierMesh,finish);block.localScale=size;
+        for(int side=-1;side<=1;side+=2)
+            Surface(block,"Side reflector strip",new Vector3(side*.222f,.76f,0),new Vector3(.012f,.13f,.42f),warning);
+        return block;
     }
     void CreateEscapeTimer()
     {
@@ -320,7 +500,7 @@ public sealed partial class HighwayChapter2Revision
         if(!RainActive||rainLogUsed)return false;
         if(rainLogWarnedAt<0f)
         {
-            owner.ui?.Publish("폭우 속 통나무 트럭 접근! 낙하에 대비하세요.");
+            owner.ui?.HoldHazard("폭우 속 통나무 트럭 접근! 낙하에 대비하세요.");
             rainLogWarnedAt=rainElapsed;
         }
         // Allow 1.15 real seconds at x2 before the truck even begins its release.
@@ -344,7 +524,7 @@ public sealed partial class HighwayChapter2Revision
         RenderSettings.fogEndDistance=trapped?Mathf.Lerp(43f,32f,boreDepth):Mathf.Lerp(160f,Mathf.Lerp(118f,155f,truckReadability),amount);
         if(drivingBore)
         {
-            RenderSettings.fogColor=Color.Lerp(oldFogColor,new Color(.30f,.266f,.221f),amount);
+            RenderSettings.fogColor=Color.Lerp(oldFogColor,new Color(.22f,.255f,.27f),amount);
             RenderSettings.fogStartDistance=Mathf.Lerp(oldFogStart,36f,amount);
             RenderSettings.fogEndDistance=Mathf.Lerp(oldFogEnd,78f,amount);
         }
@@ -364,15 +544,16 @@ public sealed partial class HighwayChapter2Revision
         foreach(var item in tunnelMuteRenderers)if(item.renderer)item.renderer.forceRenderingOff=muted||item.hidden;
         foreach(var item in tunnelMuteCanvases)if(item.canvas)item.canvas.enabled=!muted&&item.enabled;
     }
+    public static float LeftClosureEdge => -.5f*HighwayChapter2Data.Value("laneWidth");
     void PrepareLeftClosure(Material m)
     {
-        for(float at=LeftClosureFrom;at<LeftClosureTo;at+=4.2f)
+        float edge=LeftClosureEdge;
+        BuildRoadStrip("Continuous left lane closure",LeftClosureFrom,LeftClosureTo,3f*edge,edge,.025f,m,root);
+        float length=(LeftClosureTo-LeftClosureFrom)/5;
+        for(int i=0;i<5;i++)
         {
-            float lane=HighwayChapter2Data.Lane(0);
-            var block=Cube(root,"53% closed lane concrete",new Vector3(3.15f,.92f,3.95f),m);
-            Pose(block,at,lane,.57f,false);
-            var stripe=Surface(block,"Closed lane reflective chevron",new Vector3(0,.08f,-.507f),new Vector3(.94f,.24f,.029f),warning);
-            stripe.localRotation=Quaternion.Euler(0,0,16);
+            var block=JerseyBarrier(root,"53% closed lane concrete",new Vector3(.62f,.92f,length),m);
+            Pose(block,LeftClosureFrom+(i+.5f)*length,edge-.31f,.025f,false);
         }
     }
     void PrepareGuidePaint()
@@ -402,7 +583,8 @@ public sealed partial class HighwayChapter2Revision
             for(int i=0;i<7;i++)
             {
                 var arrow=Arrows(root,lane==1?"Middle lane pink guidance":"Right lane green guidance",lane==1?rose:lime,true);
-                Pose(arrow,fork.start-42f+i*5.5f,HighwayChapter2Data.Lane(lane),.144f,false);
+                float d=fork.start-42f+i*5.5f,x=HighwayChapter2Data.Lane(lane);
+                PoseRoadMark(owner.Route,arrow,d,x,false);
             }
         }
     }
@@ -421,6 +603,18 @@ public sealed partial class HighwayChapter2Revision
         var right=Vector3.Cross(Vector3.up,fwd);
         owner.Route.Sample(2300f,false,out var entry,out var entryForward);
         var entryRight=Vector3.Cross(Vector3.up,entryForward);
+        // Both edges of the opposing straight are parallel from 840 to 1060.
+        owner.Route.Sample(840f,false,out var start,out var axis);
+        var end=owner.Route.Point(1060f);
+        var outward=-Vector3.Cross(Vector3.up,axis);
+        Vector3 CorridorPoint(Vector3 point)
+        {
+            var offset=point-start;
+            float along=Vector3.Dot(offset,axis);
+            return new Vector3(Vector3.Dot(offset,outward),point.y-Mathf.Lerp(start.y,end.y,along/220f),along);
+        }
+        var corridor=new Bounds(new Vector3(16.5f,2.55f,110f),new Vector3(15.7f,4.95f,220f));
+        var oppositeRegion=new Bounds((start+end)*.5f+outward*16.5f+Vector3.up*2.5f,new Vector3(18f,9f,222f));
         foreach(var filter in map.GetComponentsInChildren<MeshFilter>(false))
         {
             if(!filter.transform.parent||!filter.transform.parent.name.StartsWith("Toon highway finishes",System.StringComparison.Ordinal)||
@@ -431,8 +625,10 @@ public sealed partial class HighwayChapter2Revision
             float d=1370f+Vector3.Dot(relative,fwd), across=Vector3.Dot(relative,right);
             float longitudinalExtent=Vector3.Dot(bounds.extents,new Vector3(Mathf.Abs(fwd.x),0,Mathf.Abs(fwd.z)));
             float lateralExtent=Vector3.Dot(bounds.extents,new Vector3(Mathf.Abs(right.x),0,Mathf.Abs(right.z)));
-            bool bottle=d+longitudinalExtent>=1290f&&d-longitudinalExtent<=1500f&&across+lateralExtent>=-.5f&&across-lateralExtent<=9.2f;
-            if(!bottle&&!bounds.Intersects(new Bounds(entry+entryForward*18f,new Vector3(70f,20f,70f))))continue;
+            bool bottle=d+longitudinalExtent>=BalconyRailFrom&&d-longitudinalExtent<=BalconyRailTo&&
+                across+lateralExtent>=BalconyRailInner&&across-lateralExtent<=BalconyRailOuter;
+            bool opposite=bounds.Intersects(oppositeRegion);
+            if(!bottle&&!opposite&&!bounds.Intersects(new Bounds(entry+entryForward*18f,new Vector3(70f,20f,70f))))continue;
             var vertices=source.vertices;
             var world=filter.transform.localToWorldMatrix;
             Mesh clipped=null;
@@ -449,7 +645,7 @@ public sealed partial class HighwayChapter2Revision
                     float station=1370f+Vector3.Dot(local,fwd), lane=Vector3.Dot(local,right);
                     float heightSpan=Mathf.Max(a.y,Mathf.Max(b.y,c.y))-Mathf.Min(a.y,Mathf.Min(b.y,c.y));
                     bool limestone=filter.name=="Toon batch Toon warm limestone";
-                    bool oldRail=station>=1290f&&station<=1500f&&lane>=-.5f&&lane<=(limestone?7.2f:9.2f)&&
+                    bool oldRail=In(station,BalconyRailFrom,BalconyRailTo)&&In(lane,BalconyRailInner,limestone?7.2f:BalconyRailOuter)&&
                         local.y>=.16f&&local.y<=4.35f&&heightSpan<=(limestone?.48f:1.15f);
                     if(limestone)
                         oldRail&=(a-b).sqrMagnitude<1f&&(a-c).sqrMagnitude<1f&&(b-c).sqrMagnitude<1f;
@@ -457,6 +653,12 @@ public sealed partial class HighwayChapter2Revision
                     var arrival=(a+b+c)/3-entry;
                     float along=Vector3.Dot(arrival,entryForward),side=Vector3.Dot(arrival,entryRight);
                     bool entryTrim=along>=-9f&&along<=40f&&side>=1f&&side<=14f&&arrival.y>=0&&arrival.y<=5f;
+                    if(opposite)
+                    {
+                        var triangle=new Bounds(CorridorPoint(a),Vector3.zero);
+                        triangle.Encapsulate(CorridorPoint(b));triangle.Encapsulate(CorridorPoint(c));
+                        if(corridor.Intersects(triangle))continue;
+                    }
                     if(oldRail||entryTrim)continue;
                     keep.Add(indices[i]);keep.Add(indices[i+1]);keep.Add(indices[i+2]);
                 }
@@ -498,13 +700,12 @@ public sealed partial class HighwayChapter2Revision
             Vector3 rel=p-mid;float station=1370f+Vector3.Dot(rel,forward);
             float right=Vector3.Dot(rel,Vector3.Cross(Vector3.up,forward));
             if(Mathf.Abs(rel.y)>2.4f)continue;
-            if(curved?(station<1290||station>1500||right< -6.5f||right>11f)
-                     :(station<1311||station>1420||right<5f||right>9.5f))continue;
+            if(!In(station,BalconyRailFrom,BalconyRailTo)||!In(right,BalconyRailInner,BalconyRailOuter))continue;
             HideScenery(r.transform);
         }
         ClipBottleSceneryRails(map.transform);
         var finish=NovemberMaterial(new Color(.55f,.60f,.62f));
-        for(float d=1311f;d<1420f;d+=6f)
+        for(float d=BalconyRailFrom+3f;d<BalconyRailTo;d+=6f)
         {
             for(int side=0;side<2;side++)
             {
@@ -528,20 +729,24 @@ public sealed partial class HighwayChapter2Revision
         }
         for(int i=0;i<5;i++)
         {
+            var position=new Vector3(i%2==0?-2.15f:2.15f,.15f,-8f+i*4f);
+            Vector3 world=pit.TransformPoint(position);
+            bool occupied=false;
+            if(owner.workRoot)foreach(Transform taper in owner.workRoot)
+                if(taper.name.StartsWith("Taper cone",System.StringComparison.Ordinal) &&
+                   Vector3.ProjectOnPlane(taper.position-world,Vector3.up).sqrMagnitude<=.60f*.60f){occupied=true;break;}
+            if(occupied)continue;
             var cone=new GameObject("Cone above excavation rim").transform;cone.SetParent(pit,false);
-            cone.localPosition=new Vector3(i%2==0?-2.15f:2.15f,.15f,-8f+i*4f);
+            cone.localPosition=position;
             Surface(cone,"Cone black foot",new Vector3(0,.035f,0),new Vector3(.46f,.07f,.46f),dark);
-            for(int j=0;j<4;j++)
-            {
-                float wide=.34f-.068f*j;
-                Surface(cone,"Road cone reflective tiers",new Vector3(0,.122f+j*.104f,0),new Vector3(wide,.105f,wide),j==2?bodyWhite:warning);
-            }
+            AddConeBody(cone,Vector3.up*.07f,Vector3.one,warning,bodyWhite);
             GroundWorkCone(cone);
         }
     }
     void ImproveFatalPothole(Material[] texture,Material ledge)
     {
         if(!owner.hole)return;
+        owner.hole.UseHighwayRim();
         var hole=owner.hole.transform;
         foreach(Transform cone in hole)
         {
@@ -555,7 +760,7 @@ public sealed partial class HighwayChapter2Revision
         for(int i=0;i<12;i++)
         {
             float angle=i*30f;
-            var edge=Surface(rim,"Broken asphalt slab",Quaternion.Euler(0,angle,0)*new Vector3(0,-.045f,1.38f),
+            var edge=Surface(rim,"Broken asphalt slab",Quaternion.Euler(0,angle,0)*new Vector3(0,-.045f,RoadPotholeHazard.RimRadius),
                 new Vector3(.58f,.19f,.42f),i%3==0?ledge:texture[i%texture.Length]);
             edge.localRotation=Quaternion.Euler(i%2==0?11:-8,angle+10,-8);
         }
@@ -563,9 +768,14 @@ public sealed partial class HighwayChapter2Revision
     float ConstrainNovember(PlayerScript player,float from,float to,float lane)
     {
         bool touches(float a,float b)=>HighwayExcavatorEncounter.TouchesSpan(from,to,a,b);
-        if((touches(TunnelFrom,TunnelCollapse)&&lane < -HighwayChapter2Data.Value("laneWidth")*.5f)||
-           (touches(LeftClosureFrom,LeftClosureTo)&&lane < -HighwayChapter2Data.Value("laneWidth")*.50f))
-        {player.DieFromFatalHazard(false,PlayerDamageCause.Roadblock);return from;}
+        const float footprintMargin=.3f;
+        if(lane-footprintMargin <= LeftClosureEdge)
+        {
+            if(touches(PortalPitFrom,PortalPitTo) || touches(TunnelFrom,TunnelCollapse))
+            {player.DieFromFatalHazard(true,PlayerDamageCause.Hole);return from;}
+            if(touches(LeftClosureFrom,LeftClosureTo))
+            {player.DieFromFatalHazard(false,PlayerDamageCause.Roadblock);return from;}
+        }
         if(rubble&&rubble.Alive&&from<TunnelCollapse&&to>=TunnelStop)return Mathf.Max(from,TunnelStop);
         return to;
     }
@@ -573,26 +783,13 @@ public sealed partial class HighwayChapter2Revision
     {
         if(!rubble)return;
         TickLook5Collapse(d);
-        foreach(var item in farRoofPanels)
-        {
-            // The distant vault closes the silhouette of the tunnel without an
-            // opaque roof above playable lanes in the near field.
-            bool show=d<292f&&item.at>=d+37f;
-            if(item.panel&&item.panel.activeSelf!=show)item.panel.SetActive(show);
-        }
-        if(approachCanopy)
-        {
-            // The extra exterior is visible on approach only. Keep the gameplay
-            // camera clear as it rises over the original inward-facing lining.
-            bool show=d<TunnelVisualFrom+1f;
-            if(approachCanopy.activeSelf!=show)approachCanopy.SetActive(show);
-        }
+        UpdateTunnelCutaway(d);
         if(!collapseStarted&&d>=294f&&d<=TunnelStop)
         {
+            foreach(var car in tunnelTrafficPool)if(car && car.gameObject.activeSelf)car.ClearRubbleOverlap();
             collapseStarted=true;rubble.gameObject.SetActive(true);rubble.ArmFixed(RubbleHealth);
             owner.feedback?.Shatter(rubble.transform.position);
         }
-        if(rubbleHitbox)rubbleHitbox.enabled=rubble.Alive&&d>=TunnelStop-.12f;
         if(collapseStarted&&rubble.Alive&&d>=TunnelStop-.12f)
         {
             timerArmed=true;escapeElapsed=Mathf.Min(RubbleSeconds,escapeElapsed+dt);
@@ -613,7 +810,7 @@ public sealed partial class HighwayChapter2Revision
         }
         SpawnTunnelTraffic(d);
         if(owner.RoadChoice==1)SpawnRoadsters(d);
-        if(!rainStarted&&d>=RainAt&&d<RainAt+18f){rainStarted=true;rainElapsed=0;}
+        if(!rainStarted && d>=RainAt){rainStarted=true;rainElapsed=0;}
         if(RainActive)rainElapsed=Mathf.Min(RainSeconds,rainElapsed+dt);
         if(rainSheet)
         {
@@ -650,161 +847,6 @@ public sealed partial class HighwayChapter2Revision
             if(bore>.001f)ControlFog(bore,false,0f,true);
             else RestoreNovemberWeather();
         }
-    }
-    // An inward-facing lining lets the high gameplay camera see into the bore from
-    // either mouth; a two-sided roof or exit cap can fill the screen on pullback.
-    void BuildGuryongLining()
-    {
-        const float half=6.32f, shoulder=2.50f, rise=8.25f;
-        const int slices=20, rings=50;
-        float length=TunnelTo-TunnelVisualFrom;
-        tunnelRoofFinish=NovemberMaterial(TunnelConcrete);
-        tunnelPanels=NovemberMaterial(TunnelPanelColor);
-        tunnelLight=NovemberMaterial(TunnelWhite);
-        var joints=NovemberMaterial(new Color(.34f,.335f,.315f));
-        var rail=NovemberMaterial(new Color(.48f,.51f,.50f));
-        var curb=NovemberMaterial(new Color(.61f,.59f,.53f));
-        Vector2 Arch(float angle,float offset=0)
-            =>new((half+offset)*Mathf.Cos(angle),shoulder+(rise+offset)*Mathf.Sin(angle));
-        Vector3 Point(Vector2 xy,float z)
-        {
-            owner.Route.Sample(TunnelVisualFrom+z,false,out var center,out var forward);
-            return tunnel.InverseTransformPoint(center+Vector3.Cross(Vector3.up,forward)*xy.x+Vector3.up*xy.y);
-        }
-
-        var vertices=new List<Vector3>();
-        var triangles=new List<int>();
-        void Quad(Vector2 a,Vector2 b,float start,float end)
-        {
-            int i=vertices.Count;
-            vertices.Add(Point(a,start));vertices.Add(Point(b,start));
-            vertices.Add(Point(b,end));vertices.Add(Point(a,end));
-            triangles.Add(i);triangles.Add(i+2);triangles.Add(i+1);
-            triangles.Add(i);triangles.Add(i+3);triangles.Add(i+2);
-        }
-        void Face(Vector2 a,Vector2 b,Vector2 outerA,Vector2 outerB,float z)
-        {
-            int i=vertices.Count;
-            vertices.Add(Point(a,z));vertices.Add(Point(outerA,z));
-            vertices.Add(Point(outerB,z));vertices.Add(Point(b,z));
-            triangles.Add(i);triangles.Add(i+2);triangles.Add(i+1);
-            triangles.Add(i);triangles.Add(i+3);triangles.Add(i+2);
-        }
-        void Bake(string meshName,Material mat)
-        {
-            var mesh=new Mesh{name=meshName};
-            mesh.SetVertices(vertices);mesh.SetTriangles(triangles,0);mesh.RecalculateNormals();mesh.RecalculateBounds();
-            tunnelMeshes.Add(mesh);
-            var child=new GameObject(meshName,typeof(MeshFilter),typeof(MeshRenderer));
-            child.transform.SetParent(tunnel,false);
-            child.GetComponent<MeshFilter>().sharedMesh=mesh;
-            var renderer=child.GetComponent<MeshRenderer>();
-            renderer.sharedMaterial=mat;renderer.shadowCastingMode=UnityEngine.Rendering.ShadowCastingMode.Off;
-            renderer.receiveShadows=false;
-            vertices.Clear();triangles.Clear();
-        }
-        void ArchBands(float start,float end,float inset=0)
-        {
-            for(int i=0;i<slices;i++)
-                Quad(Arch(Mathf.PI*i/slices,inset),Arch(Mathf.PI*(i+1)/slices,inset),start,end);
-        }
-        for(int r=0;r<rings;r++)ArchBands(length*r/rings,length*(r+1)/rings);
-        Bake("Inward-facing concrete vault",tunnelRoofFinish);
-        // The shallow outer shoulders are visible from the unchanged high camera.
-        // Keep the central crown one-sided so approaching traffic is never hidden.
-        for(int r=0;r<rings;r++)
-        {
-            float z=length*r/rings,end=length*(r+1)/rings;
-            for(int i=0;i<slices;i++)
-            {
-                if(i<slices-5)continue; // Leave the camera-side shoulder open above the live lanes.
-                float a=Mathf.PI*i/slices,b=Mathf.PI*(i+1)/slices;
-                Quad(Arch(b,.035f),Arch(a,.035f),z,end);
-            }
-        }
-        Bake("Camera-safe exterior tunnel shoulders",tunnelRoofFinish);
-        var outerCrown=NovemberMaterial(new Color(.41f,.366f,.307f));
-        for(float z=18f;z<length;z+=6f)
-        {
-            for(int i=0;i<slices;i++)
-            {
-                float a=Mathf.PI*i/slices,b=Mathf.PI*(i+1)/slices;
-                Quad(Arch(b,.09f),Arch(a,.09f),z,Mathf.Min(z+6f,length));
-            }
-            Bake("Distant concrete cutaway crown",outerCrown);
-            var crown=tunnel.GetChild(tunnel.childCount-1).gameObject;
-            farRoofPanels.Add((TunnelVisualFrom+z,crown));
-        }
-        // Add a short outward-facing concrete hood. Do not make the full roof
-        // double sided: that would obscure the high camera throughout the tunnel.
-        for(int i=0;i<slices;i++)
-        {
-            float a=Mathf.PI*i/slices,b=Mathf.PI*(i+1)/slices;
-            Quad(Arch(b,.48f),Arch(a,.48f),0f,18f);
-            Face(Arch(b,.09f),Arch(a,.09f),Arch(b,.48f),Arch(a,.48f),18f);
-        }
-        Bake("Short exterior portal hood",NovemberMaterial(new Color(.59f,.59f,.54f)));
-        approachCanopy=tunnel.GetChild(tunnel.childCount-1).gameObject;
-        for(int r=1;r<rings;r++)
-        {
-            float z=length*r/rings;
-            ArchBands(z-.035f,z+.035f,-.025f);
-        }
-        Bake("Cast concrete expansion seams",joints);
-        for(int i=0;i<slices;i++)
-        {
-            float a=Mathf.PI*i/slices,b=Mathf.PI*(i+1)/slices;
-            Face(Arch(a),Arch(b),Arch(a,.62f),Arch(b,.62f),0);
-        }
-        Face(new(half,0),new(half,shoulder),new(half+.62f,0),new(half+.62f,shoulder),0);
-        Face(new(-half,shoulder),new(-half,0),new(-half-.62f,shoulder),new(-half-.62f,0),0);
-        Bake("Entrance portal trim, no exit cap",curb);
-        for(int r=0;r<rings;r++)
-        {
-            float z=length*r/rings,end=length*(r+1)/rings;
-            Quad(new(half,.18f),new(half,shoulder),z,end);
-            Quad(new(-half,shoulder),new(-half,.18f),z,end);
-        }
-        Bake("Pale ceramic lower wall",tunnelPanels);
-        for(float y=.48f;y<shoulder;y+=.32f)
-        {
-            Quad(new(half-.012f,y),new(half-.012f,y+.018f),0,length);
-            Quad(new(-half+.012f,y+.018f),new(-half+.012f,y),0,length);
-        }
-        Bake("Horizontal tile grout",rail);
-        var navy=NovemberMaterial(new Color(.156f,.239f,.319f));
-        for(int r=0;r<rings;r++)
-        {
-            float z=length*r/rings,end=length*(r+1)/rings;
-            Quad(new(half-.025f,1.22f),new(half-.025f,1.43f),z,end);
-            Quad(new(-half+.025f,1.43f),new(-half+.025f,1.22f),z,end);
-        }
-        Bake("Blue tunnel wayfinding stripe",navy);
-        for(int side=-1;side<=1;side+=2)
-        {
-            for(float z=2;z<length-1;z+=5.4f)
-            {
-                var post=Surface(tunnel,"Emergency walkway post",Vector3.zero,new Vector3(.075f,.85f,.075f),rail);
-                Pose(post,TunnelVisualFrom+z,side*6.02f,.64f,false);
-            }
-            // Follow the centre-line samples rather than stretching a single straight
-            // box through the newly covered part of the route.
-            for(int r=0;r<rings;r++)
-            {
-                float a=length*r/rings,b=length*(r+1)/rings;
-                Quad(new(side*6.02f,1.005f),new(side*6.02f,1.073f),a,b);
-                Quad(new(side*6.02f,1.073f),new(side*6.02f,1.005f),a,b);
-                Quad(new(side*6.15f,.05f),new(side*6.15f,.31f),a,b);
-                Quad(new(side*6.15f,.31f),new(side*6.15f,.05f),a,b);
-            }
-            Bake("Route-following emergency rail and curb "+side,rail);
-        }
-        for(float z=2.1f;z<length-1.6f;z+=5.4f)
-        {
-            Quad(Arch(.52f,-.12f),Arch(.625f,-.12f),z,z+1.85f);
-            Quad(Arch(Mathf.PI-.625f,-.12f),Arch(Mathf.PI-.52f,-.12f),z,z+1.85f);
-        }
-        Bake("Two continuous rows of white tunnel fixtures",tunnelLight);
     }
 
     void PrepareTunnelFire()
@@ -935,7 +977,11 @@ public sealed partial class HighwayChapter2Revision
             {
                 var m=tunnelTrafficPool[row*2+lane-1];if(!m||m.gameObject.activeSelf)continue;
                 m.gameObject.SetActive(true);
-                m.Begin(owner,HighwayRevisionMover.Motion.TunnelTraffic,274f+row*11.8f+(lane==2?10.3f:0f),HighwayChapter2Data.Lane(lane),5.5f,0f,row*2+lane);
+                // Alternate the merging source and keep even the nearest cars in successive rows a hull apart.
+                int mergeLane=1+row%2;
+                float station=274f+row*11.8f+(lane==2?6f:0f);
+                m.Begin(owner,HighwayRevisionMover.Motion.TunnelTraffic,station,HighwayChapter2Data.Lane(lane),5.5f,0f,
+                    row*4+(lane==mergeLane?1:2));
             }
         }
     }

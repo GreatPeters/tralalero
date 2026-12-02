@@ -9,7 +9,7 @@ namespace IndianOceanAssets.ShooterSurvival
     public class PlayerScript : MonoBehaviour
     {
         [Header("Character Defaults (Excel / Inspector)")]
-        [Tooltip("켜면 Data.xlsx의 캐릭터 기본값이 인스펙터 값을 덮어씁니다. 엑셀에 없는 값은 아래 인스펙터 값을 사용합니다.")]
+        [Tooltip("켜면 MasterBalance.xlsx의 캐릭터 기본값이 인스펙터 값을 덮어씁니다. 엑셀에 없는 값은 아래 인스펙터 값을 사용합니다.")]
         [SerializeField] private bool useExcelCharacterDefaults = true;
 
         [Tooltip("기본 최대 체력. Excel key: playerDefaultHp")]
@@ -77,10 +77,20 @@ namespace IndianOceanAssets.ShooterSurvival
         // Local variables
         Animator playerAnimator;
         Vector3 startPos;                           // Start position of input (for mouse or touch)
+        private readonly PlayerPointerCapture pointerCapture = new();
+        private PlayerWeaponMode weaponMode;
+        public PlayerWeaponMode WeaponMode => weaponMode ??= new PlayerWeaponMode();
         WeaponManager weaponManager;                // Reference to WeaponManager
         WeaponScript currentWeaponScript;           // Reference to the script of the current weapon
-        private Vector3 previousPosition;
-        private bool isMoving;
+        private readonly PlayerRenderPose renderMotion = new();
+        private float lateralStep;
+        private float pendingDrag;
+        private Vector3 previewDrag, committedDrag;
+        internal Pose RenderPose => renderMotion.Sample(new Pose(transform.position, transform.rotation),
+            previewDrag, Time.timeAsDouble);
+        internal float RenderStation(float station) => renderMotion.Station(station, Time.timeAsDouble);
+        internal void SnapRenderPose() => renderMotion.Snap();
+        private float CurrentStation => Chapter45Director.For(this)?.Distance ?? highwayRoute?.Distance ?? 0f;
         private bool isDead = false;
         private float nextFallenPoleHitTime = float.NegativeInfinity;
         private PlayerDamageFeedback damageFeedback;
@@ -147,11 +157,24 @@ namespace IndianOceanAssets.ShooterSurvival
         private Vector3 routeLaneOrigin;
         private HighwayRoute highwayRoute;
         private HighwayEncounterLanes encounterLanes;
+        private readonly RoutePreparation routePreparation = new();
+        // This value is scoped to the current fixed forward movement step.
+        internal float PreparationForwardMultiplier { get; private set; } = 1f;
         private UnityEngine.Object stationaryCombatOwner;
         private Vector3 stationaryCombatPosition;
         public bool IsStationaryCombat => stationaryCombatOwner != null;
         public HighwayRoute ProjectileRoute => IsStationaryCombat ? null : highwayRoute;
         public RestStopHoldout HoldoutAim { get; private set; }
+        public NoryangjinAuctionHoldout AuctionAim => stationaryCombatOwner != null ? stationaryCombatOwner as NoryangjinAuctionHoldout : null;
+        public bool HasStationaryAim => IsStationaryCombat && (HoldoutAim != null || stationaryCombatOwner is NoryangjinAuctionHoldout);
+        public bool TryStationaryAim(Vector3 muzzle, out Vector3 direction)
+        {
+            if (!IsStationaryCombat) { direction = transform.forward; return false; }
+            if (HoldoutAim != null) return HoldoutAim.TryAim(muzzle, out direction);
+            if (stationaryCombatOwner is NoryangjinAuctionHoldout auction) return auction.TryAim(muzzle, out direction);
+            direction = transform.forward;
+            return false;
+        }
 
         public void SetStationaryCombat(RestStopHoldout owner, bool active)
         {
@@ -160,12 +183,22 @@ namespace IndianOceanAssets.ShooterSurvival
             SetSharkLocomotion(!IsStationaryCombat && TimeManager.isGameRunning);
         }
 
+        // Encounter owners supply their own aim and camera framing.
+        public void SetStationaryCombat(UnityEngine.Object owner, bool active)
+        {
+            if (active) { stationaryCombatOwner = owner; stationaryCombatPosition = transform.position; HoldoutAim = null; }
+            else if (stationaryCombatOwner == owner) { stationaryCombatOwner = null; HoldoutAim = null; }
+            SetSharkLocomotion(!IsStationaryCombat && TimeManager.isGameRunning);
+        }
+
         public void ApplyContinuousRoutePose(Vector3 center, Vector3 forward, float lane)
         {
+            if (!Time.inFixedTimeStep) renderMotion.Snap();
             ApplyWorldYawRotation(Quaternion.LookRotation(forward, Vector3.up));
             RebaseRouteFrame(center);
             ApplyPlayerPosition(center + routeRight * lane);
         }
+        public float RouteLaneOffset => Vector3.Dot(transform.position - routeLaneOrigin, routeRight);
         private Vector3 routeRight = Vector3.right;
         private bool routeFrameInitialized;
         private float lastHealthTextValue = float.NaN;
@@ -177,13 +210,37 @@ namespace IndianOceanAssets.ShooterSurvival
         public bool IsWorldYawTurnActive => isWorldYawTurnActive;
 #if UNITY_EDITOR
         public static event Action<PlayerScript> EditorRunPrepared;
+        // Session-only map-tool validation. These members and checks are absent from player builds.
+        public bool EditorInvincible { get; set; }
+        public int EditorBlockedHits { get; private set; }
+        public float EditorBlockedDamage { get; private set; }
+        public PlayerDamageCause EditorLastBlockedCause { get; private set; }
+        private bool BlockEditorDamage(float amount, PlayerDamageCause cause)
+        {
+            if (!EditorInvincible) return false;
+            EditorBlockedHits++;
+            EditorBlockedDamage += amount;
+            EditorLastBlockedCause = cause;
+            return true;
+        }
 #endif
+        public RunCombatGrowth CombatGrowth { get; } = new();
+
         public float MaxHealth => maxHealthWithUpgrades > 0f ? maxHealthWithUpgrades : originalHealth;
-        public float ResolvedAttackDamage => currentWeaponScript != null ? currentWeaponScript.damage : currentDamage;
+        public float ResolvedAttackDamage => currentWeaponScript != null ? currentWeaponScript.ResolvedPlayerAttack(true) : currentDamage;
+        public float PureMaxHealth
+        {
+            get
+            {
+                EnsureCharacterDefaultsInitialized();
+                return originalHealth + (UpgradeStatManager.S?.GetFlatStat(UpgradeStatManager.UpgradeType.HP) ?? 0f);
+            }
+        }
         public void ApplyRunAttackPercent(float percent)
         {
+            if (EndlessRun.Active) return;
             if (currentWeaponScript != null && !float.IsNaN(percent) && !float.IsInfinity(percent))
-                currentWeaponScript.damage *= Mathf.Max(0, 1 + percent / 100);
+                currentWeaponScript.AddRunAttack(percent, true);
         }
         public bool UseExcelCharacterDefaults => useExcelCharacterDefaults;
         public float ForwardMoveSpeed
@@ -254,11 +311,14 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private void OnEnable()
         {
+            if (Application.isPlaying) renderMotion.Bind(this);
             SubscribeToStatChanges();
         }
 
         private void OnDisable()
         {
+            ResetPointer();
+            renderMotion.Unbind();
             roadHeightFollower?.CancelPitch();
             CancelWorldYawTurn();
             UnsubscribeFromStatChanges();
@@ -279,7 +339,6 @@ namespace IndianOceanAssets.ShooterSurvival
 
             moveSensitivity = SettingsManager.DefaultMoveSensitivity;  // No longer user-adjustable
 
-            previousPosition = transform.position;
             playerMesh = transform.GetChild(0);
             RebaseRouteFrame();
             EnsurePlayerChildCanvasVisible();
@@ -289,8 +348,22 @@ namespace IndianOceanAssets.ShooterSurvival
             RefreshUpgradeStats();
         }
 
+        private void OnApplicationFocus(bool focused)
+        {
+            if (!focused) ResetPointer();
+        }
+
+        private void OnApplicationPause(bool paused)
+        {
+            if (paused) ResetPointer();
+        }
+
         private void Update()
         {
+            CapturePointerStartsAndReleases();
+            previewDrag = Vector3.zero;
+            if (pendingDrag != 0f && CanApplyLateralInput())
+                previewDrag = ResolvePlayerPosition(LateralTarget(pendingDrag, Time.fixedDeltaTime)) - transform.position;
             // Capture press anchors once per render frame, even when no physics tick runs.
             if (Application.isMobilePlatform)
             {
@@ -309,9 +382,7 @@ namespace IndianOceanAssets.ShooterSurvival
             UpdateHealth();
             RefreshCurrentWeapon();
 
-            currentDamage = currentWeaponScript != null
-                ? currentWeaponScript.damage
-                : 0f;
+            currentDamage = currentWeaponScript != null ? currentWeaponScript.ResolvedPlayerAttack(true) : 0f;
 
             PushCurrentDamageToCanvasIfChanged();
 
@@ -330,6 +401,18 @@ namespace IndianOceanAssets.ShooterSurvival
             if (!isDead && !winDancePlayed)
                 SetSharkLocomotion(TimeManager.isGameRunning && !IsStationaryCombat && !Chapter45Director.LateralLocked(this));
             ApplyHealthRegen();
+        }
+
+        public bool TryGetCurrentShotDirection(out Vector3 direction)
+        {
+            if (weaponManager == null) weaponManager = GetComponent<WeaponManager>();
+            RefreshCurrentWeapon();
+            if (currentWeaponScript != null && currentWeaponScript.isActiveAndEnabled)
+                return currentWeaponScript.TryGetPrimaryShotDirection(out direction);
+
+            // Owner configuration can precede WeaponManager.Start during a helper spawn.
+            direction = transform.forward;
+            return !HasStationaryAim || TryStationaryAim(transform.position, out direction);
         }
 
         private void RefreshCurrentWeapon()
@@ -399,6 +482,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ResetStartGesture()
         {
+            ResetPointer();
             startGestureTriggered = false;
             startGestureArmed = false;
         }
@@ -433,6 +517,18 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private void FixedUpdate()
         {
+            var start = new Pose(transform.position, transform.rotation);
+            float station = CurrentStation;
+            committedDrag = Vector3.zero;
+            StepMovement();
+            var end = new Pose(transform.position, transform.rotation);
+            lateralStep = Vector3.Dot(end.position - start.position, routeRight);
+            renderMotion.Record(start, end, committedDrag, CurrentStation - station,
+                Time.fixedTimeAsDouble, Time.fixedDeltaTime);
+        }
+
+        private void StepMovement()
+        {
             if (!TimeManager.isGameRunning || TimeManager.timeFactor <= 0f)
                 return;
 
@@ -450,6 +546,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
             if (IsStationaryCombat)
             {
+                if (!GameSpeed.ModalPaused) routePreparation.Elapse(Time.fixedUnscaledDeltaTime);
                 ApplyPlayerPosition(stationaryCombatPosition);
                 if (playerRigidbody != null) { playerRigidbody.linearVelocity = Vector3.zero; playerRigidbody.angularVelocity = Vector3.zero; }
                 SetSharkLocomotion(false);
@@ -459,6 +556,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
             if (isWorldYawTurnActive)
             {
+                if (!GameSpeed.ModalPaused) routePreparation.Elapse(Time.fixedUnscaledDeltaTime);
                 UpdateWorldYawTurn();
                 if (playerAnimator != null)
                     playerAnimator.SetBool("WalkFwd", false);
@@ -481,92 +579,188 @@ namespace IndianOceanAssets.ShooterSurvival
             PlayerInput();
         }
 
-        private void PlayerInput()
+        private void CapturePointerStartsAndReleases()
         {
-            if (currentHealth <= 0)
-            {
-                return;
-            }
-
-            // Handles player touch input for Editor and Target platform
-
+            bool paused = !TimeManager.isGameRunning || TimeManager.timeFactor <= 0f ||
+                Time.timeScale <= 0f || isDead || winDancePlayed || CanvasScript.isGameOver;
+            bool drag = !paused && Input.GetAxisRaw("Horizontal") == 0f && AuctionAim == null && CanApplyLateralInput();
+            if (!drag) pendingDrag = 0f;
             if (Application.isMobilePlatform)
             {
-                if (Input.touchCount > 0)
+                bool ownerPresent = false;
+                for (int i = 0; i < Input.touchCount; i++)
                 {
-                    Touch touch = Input.GetTouch(0);                                            // Get the first touch input
-
-                    if (touch.phase == TouchPhase.Began) startPos = touch.position;             // Set start position on touch begin
-                    if (touch.phase == TouchPhase.Moved)
-                    {
-                        Vector2 delta = touch.position - new Vector2(startPos.x, startPos.y);
-                        PlayerMove(delta.x);                                                    // Move player based on touch delta
-                        startPos = touch.position;                                              // Update start position
-                    }
+                    Touch touch = Input.GetTouch(i);
+                    if (!pointerCapture.HasPointer || touch.fingerId != pointerCapture.PointerId) continue;
+                    ownerPresent = true;
+                    if (drag && touch.phase != TouchPhase.Canceled) QueuePointer(touch.fingerId, touch.position);
+                    else pointerCapture.Rebase(touch.fingerId, touch.position);
+                    if (touch.phase == TouchPhase.Ended || touch.phase == TouchPhase.Canceled)
+                        pointerCapture.Release(touch.fingerId);
+                }
+                if (!ownerPresent) pointerCapture.Reset();
+                for (int i = 0; i < Input.touchCount; i++)
+                {
+                    Touch touch = Input.GetTouch(i);
+                    if (touch.phase == TouchPhase.Began)
+                        pointerCapture.Begin(touch.fingerId, touch.position,
+                            PlayerPointerCapture.IsOverInteractiveUI(touch.position));
                 }
             }
             else
             {
-                if (Input.GetMouseButtonDown(0)) startPos = Input.mousePosition;
-                if (Input.GetMouseButton(0))
-                {
-                    Vector3 delta = Input.mousePosition - startPos;
-                    PlayerMove(delta.x);
-                    startPos = Input.mousePosition;
-                }
-
-                float keyboardInput = Input.GetAxisRaw("Horizontal");
-                if (keyboardInput != 0)
-                {
-                    PlayerMove(keyboardInput * 15f);
-                }
+                if (Input.GetMouseButtonDown(0))
+                    pointerCapture.Begin(PlayerPointerCapture.MousePointerId, Input.mousePosition,
+                        PlayerPointerCapture.IsOverInteractiveUI(Input.mousePosition));
+                if (drag && (Input.GetMouseButton(0) || Input.GetMouseButtonUp(0)))
+                    QueuePointer(PlayerPointerCapture.MousePointerId, Input.mousePosition);
+                else pointerCapture.Rebase(PlayerPointerCapture.MousePointerId, Input.mousePosition);
+                if (!Input.GetMouseButton(0)) pointerCapture.Reset();
             }
         }
 
-        public float LateralSpeedMultiplier => 1f + Mathf.Clamp(
-            UpgradeStatManager.S != null
-                ? UpgradeStatManager.S.GetPercentStat(UpgradeStatManager.UpgradeType.LATERAL_SPEED)
-                : 0f, 0f, 50f) / 100f;
+        private void ResetPointer()
+        {
+            pointerCapture.Reset();
+            pendingDrag = 0f;
+            previewDrag = Vector3.zero;
+        }
+
+        private void QueuePointer(int pointerId, Vector2 position)
+        {
+            if (pointerCapture.TryDelta(pointerId, position, out float deltaX))
+                pendingDrag += deltaX;
+        }
+
+        private void ApplyPointerInput(int pointerId, Vector2 position, float deltaTime)
+        {
+            if (pointerCapture.TryDelta(pointerId, position, out float deltaX) && AuctionAim == null)
+                ApplyLateralInput(deltaX, deltaTime);
+        }
+
+        private void PlayerInput()
+        {
+            if (currentHealth <= 0) return;
+            // Read the configured physical axis on mobile too; held controller input owns this frame.
+            float axis = Input.GetAxisRaw("Horizontal");
+            if (AuctionAim != null)
+            {
+                // Directions are absolute choices: holding or repeating a key never
+                // accumulates rotation. Releasing it preserves the selected side.
+                if (Input.GetAxisRaw("Vertical") > .25f) AuctionAim.SelectDirection(0);
+                else if (Mathf.Abs(axis) > .25f) AuctionAim.SelectDirection(axis > 0 ? 1 : 3);
+                ResetPointer();
+                return;
+            }
+            if (axis != 0)
+            {
+                pendingDrag = 0f;
+                previewDrag = Vector3.zero;
+                if (Application.isMobilePlatform)
+                {
+                    for (int i = 0; i < Input.touchCount; i++)
+                    {
+                        var touch = Input.GetTouch(i);
+                        pointerCapture.Rebase(touch.fingerId, touch.position);
+                    }
+                }
+                else pointerCapture.Rebase(PlayerPointerCapture.MousePointerId, Input.mousePosition);
+                PlayerMove(Mathf.Clamp(axis, -1, 1) * 15f);
+                return;
+            }
+            if (Application.isMobilePlatform)
+            {
+                for (int i = 0; i < Input.touchCount; i++)
+                {
+                    Touch touch = Input.GetTouch(i);
+                    if (touch.phase == TouchPhase.Moved || touch.phase == TouchPhase.Stationary)
+                        QueuePointer(touch.fingerId, touch.position);
+                }
+            }
+            else
+            {
+                if (Input.GetMouseButton(0))
+                    QueuePointer(PlayerPointerCapture.MousePointerId, Input.mousePosition);
+            }
+            if (pendingDrag != 0f)
+            {
+                Vector3 before = transform.position;
+                ApplyLateralInput(pendingDrag, Time.fixedDeltaTime);
+                committedDrag = transform.position - before;
+            }
+            pendingDrag = 0f;
+            previewDrag = Vector3.zero;
+        }
+
+        public const float DefaultLateralSpeedMultiplier = 1.5f;
+        public float LateralSpeedMultiplier => DefaultLateralSpeedMultiplier * (SettingsManager.Instance != null ? SettingsManager.Instance.LateralSpeedFactor : 1f);
+
+        public static float LateralResponseFactor(float deltaTime, float smoothness, float timeScale)
+            => Mathf.Clamp01(deltaTime * smoothness * timeScale) * DefaultLateralSpeedMultiplier *
+                (SettingsManager.Instance != null ? SettingsManager.Instance.LateralSpeedFactor : 1f);
 
         private void PlayerMove(float deltaX)
-        {
-            if (HighwayChapter2Controller.For(this)?.PopupPending == true) return;
-            if (NoryangjinRevampDirector.LateralLocked(this)) return;
-            if (Chapter45Director.LateralLocked(this)) return;
-            if (!movement || isWorldYawTurnActive || IsStationaryCombat)
-                return;
+            => ApplyLateralInput(deltaX, Time.fixedDeltaTime);
 
+        private void ApplyLateralInput(float deltaX, float deltaTime)
+        {
+            if (!CanApplyLateralInput()) return;
+            Vector3 target = LateralTarget(deltaX, deltaTime);
+            float step = Vector3.Dot(target - transform.position, routeRight);
+            ApplyPlayerPosition(target);
+            CoastalPracticeTutorial.ObserveMovement(this, step);
+        }
+
+        private bool CanApplyLateralInput() => movement && !isWorldYawTurnActive && !IsStationaryCombat &&
+            !CoastalPracticeTutorial.IsReading && HighwayChapter2Controller.For(this)?.PopupPending != true &&
+            !NoryangjinRevampDirector.LateralLocked(this) && !Chapter45Director.LateralLocked(this);
+
+        private Vector3 LateralTarget(float deltaX, float deltaTime)
+        {
             EnsureRouteFrame();
             float sensitivityDivisor = Mathf.Abs(moveSensitivity_Devision) > 0.0001f
                 ? moveSensitivity_Devision
                 : 1f;
             float currentOffset = Vector3.Dot(transform.position - routeLaneOrigin, routeRight);
             float targetOffset = Mathf.Clamp(
-                currentOffset + deltaX * moveSensitivity / sensitivityDivisor * LateralSpeedMultiplier,
+                currentOffset + deltaX * moveSensitivity / sensitivityDivisor,
                 xRange.x,
                 xRange.y);
             if(highwayRoute!=null)targetOffset=highwayRoute.ConstrainEncounterLane(targetOffset);
             targetOffset = Chapter45Director.ConstrainLane(this, targetOffset);
-            Vector3 targetPosition = transform.position + routeRight * (targetOffset - currentOffset);
-            Vector3 nextPosition = Vector3.Lerp(
-                transform.position,
-                targetPosition,
-                Time.deltaTime * movementSmoothness * TimeManager.timeFactor);
-            ApplyPlayerPosition(nextPosition);
+            // Scale the actual response, including swipes whose target already reached a lane edge.
+            // Clamp again after the boost so fast frames cannot bypass the road or encounter limits.
+            float nextOffset = Mathf.Clamp(Mathf.LerpUnclamped(currentOffset, targetOffset,
+                LateralResponseFactor(deltaTime, movementSmoothness, TimeManager.timeFactor)), xRange.x, xRange.y);
+            if (highwayRoute != null) nextOffset = highwayRoute.ConstrainEncounterLane(nextOffset);
+            nextOffset = Chapter45Director.ConstrainLane(this, nextOffset);
+            return transform.position + routeRight * (nextOffset - currentOffset);
         }
 
         private void ApplyForwardMovement()
+        {
+            if (!GameSpeed.ModalPaused) routePreparation.EvaluateApproach(transform.position);
+            if (routePreparation.Remaining <= 0f) { AdvanceForwardCore(); return; }
+            if (GameSpeed.ModalPaused) return;
+            float activeSeconds = Time.fixedUnscaledDeltaTime;
+            PreparationForwardMultiplier = routePreparation.Multiplier(activeSeconds);
+            try { AdvanceForwardCore(); }
+            finally { PreparationForwardMultiplier = 1f; }
+            routePreparation.Elapse(activeSeconds);
+        }
+
+        private void AdvanceForwardCore()
         {
             if (Chapter45Director.TryAdvance(this, Time.fixedDeltaTime * TimeManager.timeFactor)) return;
             if (NoryangjinRevampDirector.AdvanceBranch(this, Time.fixedDeltaTime * TimeManager.timeFactor))
                 return;
             if (highwayRoute != null && highwayRoute.isActiveAndEnabled)
             {
-                highwayRoute.Advance(this, ForwardMoveSpeed * Time.fixedDeltaTime * TimeManager.timeFactor);
+                highwayRoute.Advance(this, PreparationForwardMultiplier * ForwardMoveSpeed * Time.fixedDeltaTime * TimeManager.timeFactor);
                 return;
             }
             // Curved ramps (RestStop entrance) keep the shark moving while it turns.
-            if (RouteArcDriver.TryAdvance(this, currentForwardMoveSpeed * Time.fixedDeltaTime * TimeManager.timeFactor))
+            if (RouteArcDriver.TryAdvance(this, PreparationForwardMultiplier * currentForwardMoveSpeed * Time.fixedDeltaTime * TimeManager.timeFactor))
                 return;
             if (roadHeightFollower != null && roadHeightFollower.isActiveAndEnabled &&
                 roadHeightFollower.AdvancePitch(Time.fixedDeltaTime * TimeManager.timeFactor, out float pitch))
@@ -580,10 +774,10 @@ namespace IndianOceanAssets.ShooterSurvival
 
             Vector3 nextPosition = transform.position +
                                    routeForward.normalized *
-                                   currentForwardMoveSpeed * NoryangjinRevampDirector.ForwardMultiplier(this) *
+                                   PreparationForwardMultiplier * currentForwardMoveSpeed * NoryangjinRevampDirector.ForwardMultiplier(this) *
                                    Time.fixedDeltaTime *
                                    TimeManager.timeFactor;
-            ApplyPlayerPosition(nextPosition);
+            ApplyPlayerPosition(DockForemanEncounter.ConstrainAdvance(this, nextPosition));
         }
 
         // Wet floor displacement uses the same route frame and support projection as player input.
@@ -596,14 +790,27 @@ namespace IndianOceanAssets.ShooterSurvival
             ApplyPlayerPosition(transform.position+routeRight*(next-lane));
         }
 
-        private void ApplyPlayerPosition(Vector3 position)
+        private Vector3 ResolvePlayerPosition(Vector3 position)
         {
             if (highwayRoute == null && encounterLanes != null && TimeManager.isGameRunning && !IsStationaryCombat && !isWorldYawTurnActive)
                 position = encounterLanes.ConstrainWorldPosition(position, transform.forward);
             if (roadHeightFollower != null && roadHeightFollower.TryProjectPosition(position, transform.forward, out Vector3 supported))
-                position = supported;
+                return supported;
+            return position;
+        }
+
+        private void ApplyPlayerPosition(Vector3 position)
+        {
+            position = ResolvePlayerPosition(position);
             if (playerRigidbody != null)
+            {
                 playerRigidbody.position = position;
+                if (!playerRigidbody.isKinematic)
+                {
+                    playerRigidbody.linearVelocity = Vector3.zero;
+                    playerRigidbody.angularVelocity = Vector3.zero;
+                }
+            }
 
             transform.position = position;
         }
@@ -774,10 +981,8 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private void CompleteWorldYawTurn()
         {
-            Vector3 completedRouteLaneOrigin =
-                activeWorldYawTurnSource is NoryangjinTurnSpot turnSpot
-                    ? turnSpot.transform.position
-                    : worldYawTurnLockedPosition;
+            var turnSpot = activeWorldYawTurnSource as NoryangjinTurnSpot;
+            Vector3 completedRouteLaneOrigin = turnSpot != null ? turnSpot.transform.position : worldYawTurnLockedPosition;
             ApplyWorldYawRotation(worldYawTurnTargetRotation);
             ApplyPlayerPosition(worldYawTurnLockedPosition);
             isWorldYawTurnActive = false;
@@ -785,6 +990,9 @@ namespace IndianOceanAssets.ShooterSurvival
             worldYawTurnElapsed = 0f;
             RestoreWorldYawTurnConstraints();
             RebaseRouteFrame(completedRouteLaneOrigin);
+            // Authored corners complete while forward travel is locked.
+            routePreparation.CompleteTurn(turnSpot, Mathf.DeltaAngle(worldYawTurnStartRotation.eulerAngles.y,
+                worldYawTurnTargetRotation.eulerAngles.y));
         }
 
         private void ApplyWorldYawRotation(Quaternion rotation)
@@ -795,14 +1003,9 @@ namespace IndianOceanAssets.ShooterSurvival
 
             if (playerRigidbody != null)
             {
-                playerRigidbody.MoveRotation(rotation);
                 playerRigidbody.rotation = rotation;
-                transform.rotation = rotation;
             }
-            else
-            {
-                transform.rotation = rotation;
-            }
+            transform.rotation = rotation;
 
             BulletScript.ApplyRouteTurn(this, rotationDelta);
         }
@@ -883,7 +1086,8 @@ namespace IndianOceanAssets.ShooterSurvival
                 {
                     startPos = touch.position;
                     startGestureOrigin = touch.position;
-                    startGestureArmed = canvasScript != null && canvasScript.IsPointerOverStartArea(touch.position);
+                    startGestureArmed = canvasScript != null && canvasScript.IsPointerOverStartArea(touch.position)
+                        && !PlayerPointerCapture.IsOverInteractiveUI(touch.position);
                     return;
                 }
 
@@ -904,7 +1108,8 @@ namespace IndianOceanAssets.ShooterSurvival
                 {
                     startPos = Input.mousePosition;
                     startGestureOrigin = Input.mousePosition;
-                    startGestureArmed = canvasScript != null && canvasScript.IsPointerOverStartArea(Input.mousePosition);
+                    startGestureArmed = canvasScript != null && canvasScript.IsPointerOverStartArea(Input.mousePosition)
+                        && !PlayerPointerCapture.IsOverInteractiveUI(Input.mousePosition);
                     return;
                 }
 
@@ -924,7 +1129,15 @@ namespace IndianOceanAssets.ShooterSurvival
                 canvasScript = FindFirstObjectByType<CanvasScript>();
 
             if (canvasScript != null)
+            {
+                // ResetState clears stale pointers. Keep this already-approved non-UI
+                // start swipe continuous, rebased at the start threshold without a jump.
+                int pointerId = Application.isMobilePlatform ? Input.GetTouch(0).fingerId : PlayerPointerCapture.MousePointerId;
+                Vector2 position = startPos;
                 canvasScript.PlayerPressedStartButton();
+                if (TimeManager.isGameRunning && TimeManager.timeFactor > 0f)
+                    pointerCapture.Begin(pointerId, position, false);
+            }
         }
 
         private void RotateTowardEnemy()
@@ -972,6 +1185,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private void HandleAnimation()
         {
+            if (playerAnimator == null) return;
             if (animationActive == false && TimeManager.isGameRunning == false)
             {
                 if (winDancePlayed == true) return;
@@ -983,20 +1197,16 @@ namespace IndianOceanAssets.ShooterSurvival
             if (TimeManager.Instance != null && TimeManager.Instance.isForwardMarchScene == false && winDancePlayed == false)
                 playerAnimator.SetBool("WalkFwd", false);
 
-            EnsureRouteFrame();
-            Vector3 positionDelta = transform.position - previousPosition;
-            float lateralDelta = Vector3.Dot(positionDelta, routeRight);
-            isMoving = Mathf.Abs(lateralDelta) > 0.01f;
+            bool isMoving = Mathf.Abs(lateralStep) > 0.01f;
             playerAnimator.SetBool("IsMoving", isMoving);
 
             if (isMoving == true && winDancePlayed == false)
             {
                 playerAnimator.SetInteger(
                     "MoveDirection",
-                    lateralDelta > 0f ? 1 : -1);
+                    lateralStep > 0f ? 1 : -1);
             }
 
-            previousPosition = transform.position;
         }
 
 
@@ -1012,6 +1222,23 @@ namespace IndianOceanAssets.ShooterSurvival
             }
 
             winDancePlayed = true;
+        }
+
+        private bool equippedStartShield;
+        public bool EquipmentShieldReady => equippedStartShield;
+        public float EquipmentShotAttackMultiplier => 1f + (UpgradeStatManager.S != null ?
+            UpgradeStatManager.S.GetPercentStat(UpgradeStatManager.UpgradeType.SHOT_HP_COST_ATTACK) / 100f : 0f);
+        public float EquipmentHitHeal => UpgradeStatManager.S != null ?
+            UpgradeStatManager.S.GetFlatStat(UpgradeStatManager.UpgradeType.HEAL_ON_HIT) : 0f;
+
+        public void SpendEquipmentShotHealth()
+        {
+            if (currentHealth <= 0f || EquipmentShotAttackMultiplier <= 1f) return;
+            // This is a weapon cost, not a hit: never consume any kind of shield.
+            float cost = Mathf.Min(1f, currentHealth);
+            currentHealth -= cost;
+            if (currentHealth <= 0f) ReportDamage(cost, PlayerDamageCause.NegativeBonus);
+            UpdateHealthAfterDamage(true);
         }
 
         public event Action<float, PlayerDamageCause> DamageTaken;
@@ -1057,7 +1284,7 @@ namespace IndianOceanAssets.ShooterSurvival
             if (healthText != null &&
                 (force || !Mathf.Approximately(lastHealthTextValue, currentHealth)))
             {
-                healthText.text = currentHealth.ToString("N0");
+                MaterText.Set(healthText, currentHealth.ToString("N0"));
                 lastHealthTextValue = currentHealth;
                 statusChanged = true;
             }
@@ -1080,6 +1307,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ApplyHarnessHealthDelta(float delta)
         {
+            EndlessRun.MarkDebug();
             if (delta < 0f) { ApplyDamage(-delta, PlayerDamageCause.Other); return; }
             Heal(delta);
         }
@@ -1087,9 +1315,19 @@ namespace IndianOceanAssets.ShooterSurvival
         public float ApplyDamage(float amount, PlayerDamageCause cause)
         {
             if(currentHealth<=0||amount<=0||float.IsNaN(amount)||float.IsInfinity(amount))return 0;
+#if UNITY_EDITOR
+            if (BlockEditorDamage(amount, cause)) return 0;
+#endif
+            if (DeviceCheatSession.Invincible) return 0;
             if (HighwayChapter2Controller.For(this)?.ConsumeShield(amount, cause) == true) return 0;
             if (NoryangjinRevampDirector.ConsumeShield(this, amount, cause)) return 0;
             if (Chapter45Director.PreventDamage(this, amount)) return 0;
+            if (HelperSupportRoles.TryProtect(this, amount, cause)) return 0;
+            if (equippedStartShield && cause != PlayerDamageCause.Hole && cause != PlayerDamageCause.NegativeBonus)
+            {
+                equippedStartShield = false;
+                return 0;
+            }
             return ApplyUnprotectedDamage(amount, cause);
         }
 
@@ -1097,6 +1335,10 @@ namespace IndianOceanAssets.ShooterSurvival
         // contacts use this same reporting/death path without consuming a shield.
         private float ApplyUnprotectedDamage(float amount, PlayerDamageCause cause)
         {
+#if UNITY_EDITOR
+            if (BlockEditorDamage(amount, cause)) return 0;
+#endif
+            if (DeviceCheatSession.Invincible) return 0;
             float applied=Mathf.Min(currentHealth,amount);
             currentHealth -= applied;
             ReportDamage(applied, cause);
@@ -1104,8 +1346,26 @@ namespace IndianOceanAssets.ShooterSurvival
             return applied;
         }
 
-        public float Heal(float amount)
+        public bool TryPurchaseExtraProjectiles(WeaponScript weapon, int requested)
         {
+            if (isDead || weapon == null || !weapon.transform.IsChildOf(transform)) return false;
+            float before = currentHealth;
+            if (!ProjectileChoiceRules.TryApply(ref weapon.bulletCount, weapon.ProjectileCapacity,
+                    requested, ref currentHealth)) return false;
+
+            // Both fields are committed before presentation/events. A failed observer must
+            // not leave free projectiles, lost HP without projectiles, or a retryable grant.
+            try { if (before > currentHealth) ReportDamage(before - currentHealth, PlayerDamageCause.NegativeBonus); }
+            catch (Exception error) { Debug.LogException(error); }
+            try { UpdateHealthAfterDamage(true); }
+            catch (Exception error) { Debug.LogException(error); }
+            return true;
+        }
+
+        public float Heal(float amount) => HealAllowed(amount, false);
+        private float HealAllowed(float amount, bool skin)
+        {
+            if (EndlessRun.Active && !skin) return 0f;
             if (isDead || currentHealth <= 0f || amount <= 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return 0f;
             float restored = Mathf.Min(amount, Mathf.Max(0f, MaxHealth - currentHealth));
             if (restored <= 0f) return 0f;
@@ -1161,19 +1421,32 @@ namespace IndianOceanAssets.ShooterSurvival
             if (fallIntoHole) damageFeedback?.FallIntoHole();
         }
 
-        public void ApplyRunHealthBonus(float amount, bool percent)
+        public void ApplyRunHealthBonus(float amount, bool percent) =>
+            TryApplyRunHealthBonus(amount, percent);
+
+        public bool TryApplyRunHealthBonus(float amount, bool percent)
         {
+            if (EndlessRun.Active || isDead || currentHealth <= 0f) return false;
             if (float.IsNaN(amount) || float.IsInfinity(amount) || amount < 0f)
                 throw new ArgumentOutOfRangeException(nameof(amount));
-            if (isDead || currentHealth <= 0f) return;
-            float increase = percent ? MaxHealth * amount / 100f : amount;
-            if (increase > 0) GameAudioService.Play(GameSound.Heal);
-            runMaxHealthBonus += increase;
-            maxHealthWithUpgrades = MaxHealth + increase;
-            Heal(increase);
-            UpdateHealth();
-        }
 
+            float previousMaximum = MaxHealth;
+            // Resolve the percentage against the health that existed at the time of collection.
+            float increase = percent ? previousMaximum * (amount / 100f) : amount;
+            float nextMaximum = previousMaximum + increase;
+            if (nextMaximum <= previousMaximum || float.IsNaN(nextMaximum) || float.IsInfinity(nextMaximum))
+                return false;
+
+            runMaxHealthBonus += nextMaximum - previousMaximum;
+            maxHealthWithUpgrades = nextMaximum;
+            // A capacity pickup also grants that many current HP. Preserve existing overheal;
+            // the HUD publishes both numbers together, even when the fill stays at 100%.
+            if (currentHealth < nextMaximum)
+                currentHealth = Mathf.Min(nextMaximum, currentHealth + (nextMaximum - previousMaximum));
+            UpdateHealth();
+            GameAudioService.Play(GameSound.Heal);
+            return true;
+        }
         public void ClearRunHealthBonuses()
         {
             runMaxHealthBonus = 0f;
@@ -1182,6 +1455,7 @@ namespace IndianOceanAssets.ShooterSurvival
 
         void OnTriggerEnter(Collider other)
         {
+            if (ReplayFeaturePolicy.Practice) return;
             if (other.CompareTag("GameEndTriggerTag"))
             {
                 CanvasScript canvasScript = FindAnyObjectByType<CanvasScript>();
@@ -1191,6 +1465,16 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ResetState()
         {
+            renderMotion.Snap();
+            lateralStep = 0f;
+            equippedStartShield = UpgradeStatManager.S != null &&
+                UpgradeStatManager.S.GetFlatStat(UpgradeStatManager.UpgradeType.START_SHIELD) > 0f;
+            WeaponMode.Reset();
+            ResetPointer();
+            CombatGrowth.Reset();
+#if UNITY_EDITOR
+            EditorBlockedHits = 0; EditorBlockedDamage = 0; EditorLastBlockedCause = PlayerDamageCause.None;
+#endif
             LastDamageCause=PlayerDamageCause.None;LastDamageAmount=0;LastDamageWasFatal=false;
             nextFallenPoleHitTime = float.NegativeInfinity;
             damageFeedback?.ResetFeedback();
@@ -1202,6 +1486,7 @@ namespace IndianOceanAssets.ShooterSurvival
             stationaryCombatOwner = null; HoldoutAim = null;
             highwayRoute = FindFirstObjectByType<HighwayRoute>();
             encounterLanes = highwayRoute == null ? FindFirstObjectByType<HighwayEncounterLanes>() : null;
+            routePreparation.Reset();
             highwayRoute?.BeginRun();
             var slip = GetComponent<OilSteeringEffect>();
             if (slip != null) slip.Clear();
@@ -1259,9 +1544,14 @@ namespace IndianOceanAssets.ShooterSurvival
             if (playerChildCanvas != null)
                 return playerChildCanvas;
 
+            // The damage vignette also lives below the player and has its own overlay canvas.
+            playerChildCanvas = healthBar != null ? healthBar.GetComponentInParent<Canvas>(true) : null;
+            if (playerChildCanvas != null && playerChildCanvas.transform.IsChildOf(transform) &&
+                playerChildCanvas.transform != transform) return playerChildCanvas;
+            playerChildCanvas = null;
             foreach (var canvas in GetComponentsInChildren<Canvas>(true))
             {
-                if (canvas.transform != transform)
+                if (canvas.transform != transform && canvas.renderMode == RenderMode.WorldSpace)
                 {
                     playerChildCanvas = canvas;
                     break;
@@ -1293,6 +1583,10 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ResetStatBonus()
         {
+            equippedStartShield = false;
+            WeaponMode.Reset();
+            ResetPointer();
+            CombatGrowth.Reset();
             runMaxHealthBonus = 0f;
             BulletScript.ResetStatBonus();
             // 泥대젰 ?먮났
@@ -1399,7 +1693,7 @@ namespace IndianOceanAssets.ShooterSurvival
         {
             if (!TimeManager.isGameRunning) return;
             if (healthRegenPerSecond <= 0f) return;
-            Heal(healthRegenPerSecond * Time.deltaTime);
+            HealAllowed(healthRegenPerSecond * Time.deltaTime, true);
         }
 
         private void EnsureCharacterDefaultsInitialized()

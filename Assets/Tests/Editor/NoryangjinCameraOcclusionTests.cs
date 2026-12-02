@@ -10,6 +10,46 @@ public sealed class NoryangjinCameraOcclusionTests
     private readonly List<GameObject> objects = new();
     private GameObject Make(string name) { var go=new GameObject(name);objects.Add(go);return go; }
     [TearDown] public void Cleanup() { foreach(var go in objects)if(go!=null)Object.DestroyImmediate(go);objects.Clear(); }
+
+    [Test] public void HighwayIndexReusesSettledPoseAndReleasesMovingGantry()
+    {
+        var scene=UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+        try
+        {
+            scene.name="HighWay";
+            var roads=Make("Roads");var player=Make("Player");var camera=Make("Camera");
+            foreach(var go in new[]{roads,player,camera})UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(go,scene);
+            for(int i=0;i<32;i++)
+            {
+                var tile=GameObject.CreatePrimitive(PrimitiveType.Cube);
+                UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(tile,scene);
+                tile.transform.SetParent(roads.transform,false);tile.transform.position=new Vector3(250+i*32,0,0);
+            }
+            var sign=GameObject.CreatePrimitive(PrimitiveType.Cube);
+            UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(sign,scene);
+            sign.transform.position=new Vector3(0,5,-5);sign.transform.localScale=new Vector3(8,10,1);
+            camera.transform.position=new Vector3(0,10,-10);
+            var oc=camera.AddComponent<NoryangjinCameraOcclusion>();
+            oc.Configure(player.transform,roads.transform);oc.ConfigureAdditionalOccluders(new[]{sign.transform});
+            oc.IndexHighwayRoads();oc.RefreshVisibility(.01f);
+            var r=sign.GetComponent<Renderer>();
+            Assert.That(oc.SceneryOpacity(r),Is.GreaterThan(.4f).And.LessThan(1f));
+            oc.RefreshVisibility(1f);
+            Assert.That(oc.SceneryOpacity(r),Is.EqualTo(.4f));
+            Assert.That(oc.ScannedGroupCount,Is.EqualTo(1));
+            oc.RefreshVisibility(1f);
+            Assert.That(oc.ScannedGroupCount,Is.Zero);
+            sign.transform.position+=Vector3.right*300;
+            oc.RefreshVisibility(1f);
+            Assert.That(oc.FadedCount,Is.Zero);
+            Assert.That(r.enabled,Is.True);
+            oc.RefreshVisibility(1f);
+            camera.transform.position+=Vector3.right*.002f;
+            oc.RefreshVisibility(1f);
+            Assert.That(oc.ScannedGroupCount,Is.Zero,"Sub-centimetre jitter in clear space reuses the last result");
+        }
+        finally { UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(scene); }
+    }
     [Test] public void SevereGantryFadesToFortyPercent_WhileRoadAndCollisionStayVisible()
     {
         var player=Make("Player");var roads=Make("Roads");
@@ -22,6 +62,60 @@ public sealed class NoryangjinCameraOcclusionTests
         player.transform.position=Vector3.forward*40;camera.transform.position=new Vector3(0,10,30);occlusion.RefreshVisibility();
         Assert.That(gantry.GetComponent<Renderer>().forceRenderingOff,Is.False);
         Assert.That(occlusion.FadedCount,Is.Zero);
+    }
+    [Test] public void FeedbackOverheadRoadUsesLightRoofVeilAndRestoresOriginalMaterial()
+    {
+        var player=Make("Player");var roads=Make("Roads");
+        var bridge=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(bridge);bridge.transform.SetParent(roads.transform);
+        bridge.transform.position=new Vector3(0,6,-5);bridge.transform.localScale=new Vector3(10,1,2);
+        var floor=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(floor);floor.transform.SetParent(roads.transform);
+        floor.transform.position=new Vector3(0,-.5f,0);floor.transform.localScale=new Vector3(10,1,50);
+        var renderer=bridge.GetComponent<Renderer>();var original=renderer.sharedMaterial;
+        var camera=Make("Camera");camera.transform.position=new Vector3(0,10,-10);
+        var view=camera.AddComponent<NoryangjinCameraOcclusion>();view.Configure(player.transform,roads.transform);
+        view.ConfigureFeedbackTransparency(System.Array.Empty<Transform>());view.RefreshVisibility(1);
+        Assert.That(view.SceneryOpacity(renderer),Is.EqualTo(.10f).Within(.001f));
+        Assert.That(renderer.forceRenderingOff,Is.False);Assert.That(bridge.GetComponent<Collider>().enabled,Is.True);
+        Assert.That(view.SceneryOpacity(floor.GetComponent<Renderer>()),Is.EqualTo(1));
+        Assert.That(floor.GetComponent<Collider>().enabled,Is.True);Assert.That(renderer.sharedMaterial,Is.Not.SameAs(original));
+        player.transform.position=Vector3.forward*40;camera.transform.position=new Vector3(0,10,30);view.RefreshVisibility(1);
+        Assert.That(view.FadedCount,Is.Zero);Assert.That(renderer.sharedMaterial,Is.SameAs(original));
+    }
+    [TestCase(false)] [TestCase(true)]
+    public void HiddenOverrideReplacesFadeAndRestoresOriginalRenderingState(bool originallyHidden)
+    {
+        var player=Make("Player");var roads=Make("Roads");
+        var bridge=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(bridge);bridge.transform.SetParent(roads.transform);
+        bridge.transform.position=new Vector3(0,6,-5);bridge.transform.localScale=new Vector3(10,1,2);
+        var floor=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(floor);floor.transform.SetParent(roads.transform);
+        floor.transform.position=new Vector3(0,-.5f,0);floor.transform.localScale=new Vector3(10,1,50);
+        var renderer=bridge.GetComponent<Renderer>();var original=renderer.sharedMaterial;renderer.forceRenderingOff=originallyHidden;
+        var camera=Make("Camera");camera.transform.position=new Vector3(0,10,-10);
+        var view=camera.AddComponent<NoryangjinCameraOcclusion>();view.Configure(player.transform,roads.transform);
+        view.ConfigureFeedbackTransparency(System.Array.Empty<Transform>());view.RefreshVisibility(1);
+        Assert.That(view.FadedCount,Is.EqualTo(originallyHidden?0:1));
+        view.PreferHiddenOccluders=true;view.RefreshVisibility(1);
+        Assert.That(renderer.forceRenderingOff,Is.True);Assert.That(view.FadedCount,Is.Zero);
+        Assert.That(renderer.sharedMaterial,Is.SameAs(original));
+        Assert.That(floor.GetComponent<Renderer>().forceRenderingOff,Is.False);Assert.That(bridge.GetComponent<Collider>().enabled,Is.True);
+        view.PreferHiddenOccluders=false;view.RefreshVisibility(1);
+        Assert.That(renderer.forceRenderingOff,Is.EqualTo(originallyHidden));Assert.That(view.HiddenCount,Is.Zero);
+        Assert.That(view.SceneryOpacity(renderer),Is.EqualTo(originallyHidden?1f:.1f).Within(.001f));
+        player.transform.position=Vector3.forward*40;camera.transform.position=new Vector3(0,10,30);view.RefreshVisibility(1);
+        Assert.That(renderer.forceRenderingOff,Is.EqualTo(originallyHidden));Assert.That(renderer.sharedMaterial,Is.SameAs(original));
+    }
+    [Test] public void ReleasingHiddenOverrideCannotRevealAnotherFloorsScenery()
+    {
+        var player=Make("Player");var roads=Make("Roads");
+        var bridge=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(bridge);bridge.transform.SetParent(roads.transform);
+        bridge.transform.position=new Vector3(0,6,-5);bridge.transform.localScale=new Vector3(10,1,2);
+        var owner=bridge.AddComponent<Chapter45SceneryGroup>();owner.SetVisible(true);
+        var camera=Make("Camera");camera.transform.position=new Vector3(0,10,-10);
+        var view=camera.AddComponent<NoryangjinCameraOcclusion>();view.Configure(player.transform,roads.transform);
+        view.ConfigureFeedbackTransparency(System.Array.Empty<Transform>());view.PreferHiddenOccluders=true;view.RefreshVisibility(1);
+        owner.SetVisible(false);view.PreferHiddenOccluders=false;view.RefreshVisibility(1);
+        Assert.That(owner.Hidden,Is.True);Assert.That(bridge.GetComponent<Renderer>().forceRenderingOff,Is.True);
+        Assert.That(view.HiddenCount,Is.Zero);Assert.That(view.FadedCount,Is.Zero);
     }
     [Test] public void OverheadOccluder_HidesThenRestoresWithoutRemovingFloorOrColliders()
     {
@@ -141,6 +235,48 @@ public sealed class NoryangjinCameraOcclusionTests
         var view=camera.AddComponent<NoryangjinCameraOcclusion>();view.Configure(p.transform,roads.transform);view.ConfigureClearViewOccluders(new[]{curtain.transform},true);view.RefreshVisibility();
         foreach(var strip in strips)Assert.That(strip.forceRenderingOff,Is.True);
         view.ConfigureClearViewOccluders(null,false);foreach(var strip in strips)Assert.That(strip.forceRenderingOff,Is.False);
+    }
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FeedbackModeKeepsDistantSignsSolidUntilTheyBlockNearbyPlay(bool clearViewGroup)
+    {
+        var player=Make("Player");var roads=Make("Roads");
+        var sign=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(sign);
+        sign.transform.position=new Vector3(0,5,42);sign.transform.localScale=new Vector3(24,17,8);
+        var camera=Make("Camera");camera.transform.position=new Vector3(0,12,-19);
+        var view=camera.AddComponent<NoryangjinCameraOcclusion>();view.Configure(player.transform,roads.transform);
+        if(clearViewGroup)view.ConfigureFeedbackTransparency(new[]{sign.transform});
+        else{view.ConfigureAdditionalOccluders(new[]{sign.transform});view.ConfigureFeedbackTransparency(System.Array.Empty<Transform>());}
+        view.RefreshVisibility();Assert.That(view.SceneryOpacity(sign.GetComponent<Renderer>()),Is.EqualTo(1));
+        sign.transform.position=new Vector3(0,5,-5);view.RefreshVisibility();
+        Assert.That(view.SceneryOpacity(sign.GetComponent<Renderer>()),Is.LessThan(1));
+        Assert.That(sign.GetComponent<Collider>().enabled,Is.True);
+    }
+    [Test] public void SplitPierUsesOriginalMeshInsteadOfFadingTheEmptyAisle()
+    {
+        var p=Make("Player");var roads=Make("Roads");var pier=Make("Split pier");pier.transform.SetParent(roads.transform);
+        var cube=GameObject.CreatePrimitive(PrimitiveType.Cube);objects.Add(cube);var cubeMesh=cube.GetComponent<MeshFilter>().sharedMesh;cube.SetActive(false);
+        var mesh=new Mesh();
+        try
+        {
+            mesh.CombineMeshes(new[]{
+                new CombineInstance{mesh=cubeMesh,transform=Matrix4x4.TRS(new Vector3(-4,5,-5),Quaternion.identity,new Vector3(.5f,10,.5f))},
+                new CombineInstance{mesh=cubeMesh,transform=Matrix4x4.TRS(new Vector3(4,5,-5),Quaternion.identity,new Vector3(.5f,10,.5f))}});
+            pier.AddComponent<MeshCollider>().sharedMesh=mesh;
+            var visual=Make("FadableRoadScenery");visual.transform.SetParent(pier.transform);
+            visual.AddComponent<MeshFilter>().sharedMesh=mesh;var renderer=visual.AddComponent<MeshRenderer>();renderer.sharedMaterial=cube.GetComponent<Renderer>().sharedMaterial;
+            var split=pier.AddComponent<NoryangjinRoadScenerySplit>();split.source=mesh;split.overhead=renderer;
+            var camera=Make("Camera");camera.transform.position=new Vector3(0,10,-10);
+            var view=camera.AddComponent<NoryangjinCameraOcclusion>();view.Configure(p.transform,roads.transform);view.ConfigureFeedbackTransparency(new[]{visual.transform});
+            Physics.SyncTransforms();view.RefreshVisibility();
+            Assert.That(view.SceneryOpacity(renderer),Is.EqualTo(1),"Posts beside an unobstructed aisle must remain opaque");
+            // Shift the same pier until an actual post crosses the view ray.
+            pier.transform.position=Vector3.left*4;Physics.SyncTransforms();view.RefreshVisibility();
+            Assert.That(view.SceneryOpacity(renderer),Is.LessThan(1),"Actual blocking geometry still clears the view");
+            pier.transform.position=Vector3.zero;Physics.SyncTransforms();view.RefreshVisibility();
+            Assert.That(view.FadedCount,Is.Zero);Assert.That(pier.GetComponent<MeshCollider>().enabled,Is.True);
+        }
+        finally { Object.DestroyImmediate(mesh); }
     }
 }
 #endif

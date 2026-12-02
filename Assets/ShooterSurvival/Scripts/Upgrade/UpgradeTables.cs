@@ -1,9 +1,40 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using UnityEngine;
 
 public static class UpgradeTables
 {
-    private const string FileName = "Data.xlsx";
+    public const int RapidFireUpgradeId = 11;
+    public const int LongRangeUpgradeId = 12;
+    public const int WeaponModeUpgradeMaxLevel = 50;
+    public const int WeaponModeUpgradePercentPerLevel = 2;
+    public const float WeaponModeUpgradeBonusCap = WeaponModeUpgradeMaxLevel * WeaponModeUpgradePercentPerLevel;
+    public const int MaxHealthDamageUpgradeId = 13;
+    public const float MaxShatterPercent = 3.9f;
+    public const int CriticalChanceUpgradeId = 14;
+    public const int CriticalDamageUpgradeId = 15;
+    public const int RoutePreparationUpgradeId = 16;
+
+    public const int SwitchCooldownUpgradeId = 17;
+    public const int SwitchDurationUpgradeId = 18;
+    public const int SwitchPowerUpgradeId = 19;
+    public const string SwitchCooldownText = "upgrade.switch_cooldown";
+    public const string SwitchDurationText = "upgrade.switch_duration";
+    public const string SwitchPowerText = "upgrade.switch_power";
+
+    // Keep the old workbook/save ID reserved; it is no longer a purchasable stat.
+    public const int RetiredAttackSpeedUpgradeId = 3;
+    public const int RetiredMissileDurationUpgradeId = 4;
+    public const int RetiredLateralUpgradeId = 10;
+
+    // IDs and enum values remain reserved for local/account save compatibility.
+    public static bool IsRetiredUpgradeId(int id) =>
+        id == RetiredAttackSpeedUpgradeId || id == RetiredMissileDurationUpgradeId ||
+        id == RetiredLateralUpgradeId || id == RoutePreparationUpgradeId;
+
+    public static bool IsModeReplacedUpgradeType(UpgradeStatManager.UpgradeType type) =>
+        type == UpgradeStatManager.UpgradeType.ATT_SPEED ||
+        type == UpgradeStatManager.MissileDurationUpgradeType;
+    private const string FileName = GameDataWorkbook.FileName;
     private const string SheetName = "\uC5C5\uADF8\uB808\uC774\uB4DC";
 
     private static Dictionary<int, Dictionary<int, UpgradeRow>> _map;
@@ -39,13 +70,38 @@ public static class UpgradeTables
 
         foreach (var r in rows)
         {
+            if (IsRetiredUpgradeId(r.id) || IsModeReplacedUpgradeType(r.type) ||
+                r.type == UpgradeStatManager.UpgradeType.LATERAL_SPEED) continue;
             if (!_map.TryGetValue(r.id, out var lvMap))
                 _map[r.id] = lvMap = new Dictionary<int, UpgradeRow>();
 
-            lvMap[r.level] = r;
+            lvMap[r.level] = PermanentUpgradeBalance.FromAuthored(r);
         }
 
-        Debug.Log($"[UpgradeTables] Ready. rows={rows.Count}");
+        AddWeaponSwitchRows(SwitchCooldownUpgradeId, 50, UpgradeStatManager.UpgradeType.WEAPON_SWITCH_COOLDOWN, 1f,
+            ValueType.Percent, SwitchCooldownText, "전환 대기시간", "원거리와 연사를 더 자주 바꿀 수 있어요.", 3000, 250, 20);
+        AddWeaponSwitchRows(SwitchDurationUpgradeId, 40, UpgradeStatManager.UpgradeType.WEAPON_SWITCH_DURATION, .05f,
+            ValueType.Value, SwitchDurationText, "전환 후 강화 시간", "모드 전환 후 공격력이 더 오래 올라요.", 3500, 300, 22);
+        AddWeaponSwitchRows(SwitchPowerUpgradeId, 80, UpgradeStatManager.UpgradeType.WEAPON_SWITCH_POWER, 1f,
+            ValueType.Percent, SwitchPowerText, "전환 후 추가 공격력", "모드 전환 직후 공격력이 더 크게 올라요.", 4000, 350, 25);
+
+        Debug.Log($"[UpgradeTables] Ready. workbook rows={rows.Count}");
+    }
+
+    private static void AddWeaponSwitchRows(int id, int cap, UpgradeStatManager.UpgradeType type, float step,
+        ValueType valueType, string textKey, string title, string note, int initial, int linear, int quadratic)
+    {
+        if (_map.ContainsKey(id)) throw new System.InvalidOperationException("Duplicate upgrade ID " + id);
+        var levels = _map[id] = new Dictionary<int, UpgradeRow>(cap);
+        string nameId = textKey + ".name", effectId = textKey + ".effect";
+        for (int level = 1; level <= cap; level++)
+        {
+            int n = level - 1;
+            int basePrice = initial + linear * n + quadratic * n * n;
+            levels.Add(level, new UpgradeRow { id = id, level = level, type = type, amount = step * level,
+                valueType = valueType, priceType = PriceType.Coin, price = Mathf.RoundToInt(basePrice * .70f),
+                item = title, nameTextId = nameId, note = note, effectTextId = effectId });
+        }
     }
 
     public static UpgradeRow Get(int id, int level)

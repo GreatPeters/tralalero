@@ -4,6 +4,7 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
+[DefaultExecutionOrder(2300)]
 public sealed class HighwayChapter2UI : MonoBehaviour
 {
     public TMP_FontAsset font;
@@ -23,8 +24,13 @@ public sealed class HighwayChapter2UI : MonoBehaviour
     private Image timer;
     private Sprite timerSprite;
     private HighwayRushLines rushLines;
+    private int displayedSeconds=-1;
+    private string displayedNews;
+    private bool newsBound;
     public bool RushShown => rushLines!=null&&rushLines.gameObject.activeSelf;
     private float duration, newsUntil, whooshUntil, clock, newsClock;
+    private readonly System.Collections.Generic.List<(RectTransform rect,Canvas canvas)> topHud=new();
+    private readonly Vector3[] hudCorners=new Vector3[4];
     private readonly Chapter45NoticeQueue newsQueue = new();
     private readonly Color navy = new(.045f, .10f, .25f), cream = new(1, .965f, .85f);
 
@@ -92,7 +98,7 @@ public sealed class HighwayChapter2UI : MonoBehaviour
         popup.gameObject.SetActive(false);
 
         news = Box(transform, "Breaking news", new Vector2(1040, 70), Vector2.zero, new Color(.75f, .045f, .06f));
-        news.anchorMin = news.anchorMax = new Vector2(.5f, 1); news.anchoredPosition = new Vector2(0, -320);
+        news.anchorMin = news.anchorMax = news.pivot = new Vector2(.5f, 1); news.anchoredPosition = new Vector2(0, -320);
         Text(news, "News label", "속보", new Vector2(136, 62), new Vector2(-440, 0), 42, Color.white);
         var viewport = Box(news, "Ticker viewport", new Vector2(877, 62), new Vector2(75, 0), cream);
         viewport.gameObject.AddComponent<RectMask2D>();
@@ -131,7 +137,7 @@ public sealed class HighwayChapter2UI : MonoBehaviour
         pictures[0].sprite = toll ? BonusSprite(left) : jamPicture;
         pictures[1].sprite = toll ? BonusSprite(right) : openPicture;
         if (!toll) FullUIHybridRouteChoicePresentation.TryUseHighwayPictures(pictures[0], pictures[1]);
-        timer.fillAmount = 1; MaterText.Set(countdown, Mathf.CeilToInt(Remaining).ToString());
+        timer.fillAmount = 1; RefreshCountdown();
         popup.gameObject.SetActive(true);
     }
 
@@ -147,7 +153,7 @@ public sealed class HighwayChapter2UI : MonoBehaviour
         MaterText.Set(labels[0], leftName); MaterText.Set(labels[1], rightName);
         MaterText.Set(descriptions[0], leftDetail); MaterText.Set(descriptions[1], rightDetail);
         pictures[0].sprite = leftImage; pictures[1].sprite = rightImage;
-        timer.fillAmount = 1; MaterText.Set(countdown, Mathf.CeilToInt(Remaining).ToString());
+        timer.fillAmount = 1; RefreshCountdown();
         popup.gameObject.SetActive(true);
     }
 
@@ -173,21 +179,38 @@ public sealed class HighwayChapter2UI : MonoBehaviour
         Pending = false; popup.gameObject.SetActive(false);
         Chosen?.Invoke(index);
     }
-    public void Publish(string message)
+    public void Publish(string message) => Publish(message,Chapter45NoticeQueue.Kind.Information);
+    public void PublishReward(string message) => Publish(message,Chapter45NoticeQueue.Kind.Reward);
+    public void PublishWarning(string message) => Publish(message,Chapter45NoticeQueue.Kind.Warning);
+    private void Publish(string message,Chapter45NoticeQueue.Kind kind)
     {
-        Build(); newsQueue.Warning("", message, HighwayChapter2Data.Value("newsSeconds"), newsClock);
+        Build();
+        float duration=HighwayChapter2Data.Value("newsSeconds");
+        if(kind==Chapter45NoticeQueue.Kind.Reward)newsQueue.Reward("",message,duration,newsClock);
+        else if(kind==Chapter45NoticeQueue.Kind.Warning)newsQueue.Warning("",message,duration,newsClock);
+        else newsQueue.Information("",message,duration,newsClock);
+        ShowNews();
+    }
+    public void HoldHazard(string message){Build(); newsQueue.HoldHazard(message,newsClock); ShowNews();}
+    public void ReleaseHazard(){newsQueue.ReleaseHazard();RefreshNews();}
+    public void ClearNotices(){newsQueue.Clear();if(news)RefreshNews();}
+    private void ShowNews()
+    {
+        if(newsBound && news.gameObject.activeSelf){RefreshNews();return;}
+        CacheHud();
         ticker.transform.SetParent(news, false);
         var viewport = news.Find("Ticker viewport"); if (viewport != null) viewport.gameObject.SetActive(false);
         var label = news.Find("News label"); if (label != null) label.gameObject.SetActive(false);
         var icon = news.Find("News announcement icon"); if (icon != null) icon.gameObject.SetActive(false);
-        ClassicNoticePresentation.Bind(news.gameObject, ticker);
+        ClassicNoticePresentation.Bind(news.gameObject, ticker).CacheMessageLayout=true;
+        newsBound=true;
         RefreshNews();
     }
     private void RefreshNews()
     {
         bool shown = newsQueue.TryRead(newsClock, out var notice);
-        if (shown) MaterText.Set(ticker, notice.Detail);
-        else if (!string.IsNullOrEmpty(ticker.text)) MaterText.Set(ticker, "");
+        string value=shown?notice.Detail:"";
+        if(displayedNews!=value){MaterText.Set(ticker,value);displayedNews=value;}
         if (news.gameObject.activeSelf != shown) news.gameObject.SetActive(shown);
     }
     public void NearMiss(float lane)
@@ -202,7 +225,12 @@ public sealed class HighwayChapter2UI : MonoBehaviour
         if (whoosh != null) whoosh.gameObject.SetActive(false);
         SetRush(false);
     }
-    public void SetRush(bool active){if(rushLines!=null&&rushLines.gameObject.activeSelf!=active)rushLines.gameObject.SetActive(active);}
+    public void SetRush(bool active)
+    {
+        if(!rushLines || rushLines.gameObject.activeSelf==active)return;
+        if(active)CacheHud();
+        rushLines.gameObject.SetActive(active);
+    }
     private void Cancel()
     {
         bool wasPending = Pending; Pending = false;
@@ -211,28 +239,66 @@ public sealed class HighwayChapter2UI : MonoBehaviour
     }
     private void Update()
     {
-        newsClock += Time.unscaledDeltaTime;
+        bool clockRunning=TimeManager.timeFactor>0 && !GameSpeed.ModalPaused && !GameSpeed.ReplayFrozen;
+        if(TimeManager.isGameRunning && clockRunning && !Pending)
+            newsClock += Time.unscaledDeltaTime;
         if (news != null && news.gameObject.activeSelf) RefreshNews();
         if (!TimeManager.isGameRunning) { Cancel(); SetRush(false); return; }
         clock += Time.deltaTime;
-        if (Pending)
+        if (Pending && clockRunning)
         {
             Remaining = Mathf.Max(0, Remaining - Time.unscaledDeltaTime);
-            MaterText.Set(countdown, Mathf.CeilToInt(Remaining).ToString()); timer.fillAmount = Remaining / duration;
+            RefreshCountdown(); timer.fillAmount = Remaining / duration;
             if (Remaining <= 0) { TimeoutCount++; Select(0); }
         }
         if (whoosh != null && whoosh.gameObject.activeSelf && clock >= whooshUntil) whoosh.gameObject.SetActive(false);
+    }
+    private void RefreshCountdown()
+    {
+        int seconds=Mathf.CeilToInt(Remaining);
+        if(seconds==displayedSeconds)return;
+        displayedSeconds=seconds; MaterText.Set(countdown,seconds.ToString());
     }
     private void OnDisable()
     {
         Cancel(); SetRush(false); newsQueue.Clear();
         if (news != null) RefreshNews();
     }
+    private void CacheHud()
+    {
+        topHud.Clear();
+        var hud=FindFirstObjectByType<CanvasScript>();
+        if(hud)
+        {
+            foreach(var r in hud.GetComponentsInChildren<RectTransform>(true))
+                if(r.name=="Difficulty badge" || r.name=="HealthCard" || r.name=="RunMode" || r.name=="Boss card"
+                    || r.name=="Chapter header" || r==hud.pauseButton?.transform)topHud.Add((r,r.GetComponentInParent<Canvas>()));
+            rushLines.Bind(hud.transform.Find(WeaponModeToggle.ObjectName) as RectTransform,
+                hud.transform.Find(GameSpeedToggle.ObjectName) as RectTransform,
+                hud.transform.Find(ChapterProgressHud.ObjectName) as RectTransform);
+        }
+        var escape=transform.Find("Tunnel fire timer") as RectTransform;
+        if(escape)topHud.Add((escape,escape.GetComponentInParent<Canvas>()));
+    }
+
     private void LateUpdate()
     {
         if (news == null || !news.gameObject.activeSelf) return;
         var canvas = news.GetComponentInParent<Canvas>();
-        SelectedHudLayout.FitCenterWidth(news, canvas);
+        float width=(SelectedHudLayout.NoticeRight-SelectedHudLayout.NoticeLeft)/Mathf.Max(.01f,canvas.scaleFactor);
+        if(!Mathf.Approximately(news.rect.width,width))news.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,width);
+        float bottom=SelectedHudLayout.Safe.yMax;
+        foreach(var (r,other) in topHud)
+        {
+            if(!r || !r.gameObject.activeInHierarchy)continue;
+            if(!other || !other.isActiveAndEnabled)continue;
+            var camera=other.renderMode==RenderMode.ScreenSpaceOverlay?null:other.worldCamera;
+            r.GetWorldCorners(hudCorners);
+            foreach(var corner in hudCorners)bottom=Mathf.Min(bottom,RectTransformUtility.WorldToScreenPoint(camera,corner).y);
+        }
+        RectTransformUtility.ScreenPointToWorldPointInRectangle((RectTransform)news.parent,
+            new Vector2(SelectedHudLayout.NoticeCenter,bottom-12f),null,out var top);
+        if(news.position!=top)news.position=top;
         if (news.GetComponent<ClassicNoticePresentation>() != null) return;
         var viewport = news.Find("Ticker viewport") as RectTransform;
         if (viewport != null) SelectedHudLayout.Box(viewport, .19f, .06f, .98f, .94f);

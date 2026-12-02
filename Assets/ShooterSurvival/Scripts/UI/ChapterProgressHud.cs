@@ -3,23 +3,28 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
-// Essential proposal 13: replaces the "새벽 시장 · 4:00" clock with a campaign track (chapters 1-5,
-// the current one highlighted) and the current chapter's real progress. Original art, built at
-// runtime so every chapter scene shares it. Best record is saved and shown in Settings.
+// A quiet campaign route driven by real chapter progress. Exact records remain in Settings.
 public sealed class ChapterProgressHud : MonoBehaviour
 {
     public const string ObjectName = "ChapterProgressHud";
-    private static readonly Color Done = new Color(1f, .80f, .16f), Future = new Color(.55f, .62f, .72f, .85f),
-        Ink = new Color(.03f, .08f, .20f, .92f), Track = new Color(.85f, .90f, .97f, .55f);
-    private readonly Image[] nodes = new Image[5];
+    private static readonly Color Done = new(.37f, .83f, .69f), Future = new(.78f, .84f, .84f),
+        Ink = new(.04f, .10f, .15f, .70f);
+    private readonly Image[] nodes = new Image[8];
     private Image fill;
-    private TMP_Text caption;
+    private RectTransform marker;
+    private TextMeshProUGUI percentageLabel;
+    private int lastPercentage = -1;
+    private bool percentageVisible;
+    private Vector2 percentageOffset = new(0f, -6f);
+    private Vector2 percentageSize = new(92f, 36f);
     private CanvasScript canvas;
     private ChapterProgression progression;
     private PlayerScript player;
     private readonly ChapterRunProgress progress = new();
     private bool wasRunning;
-    private int lastPercent = -1;
+    private (float progress,int chapter,int stage,int floor,bool completed,string locale,Rect safe,float scale, Rect parent) rendered;
+    private bool renderValid;
+    private Canvas layoutCanvas;
 
     public static ChapterProgressHud Create(CanvasScript canvas)
     {
@@ -29,11 +34,10 @@ public sealed class ChapterProgressHud : MonoBehaviour
         var root = new GameObject(ObjectName, typeof(RectTransform));
         root.transform.SetParent(canvas.transform, false);
         var rect = (RectTransform)root.transform;
-        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(1f, 1f);
-        // Directly under the pause gear (anchors .92-.98). One compact row so it ends above y=-240,
-        // where the Ch4/Ch5 objective panel starts, and stays clear of the HP plate on the left.
-        rect.sizeDelta = new Vector2(300f, 46f);
-        rect.anchoredPosition = new Vector2(-26f, -190f);
+        // Left margin below health, clear of right-side chapter objectives and pause gear.
+        rect.anchorMin = new Vector2(0, .37f); rect.anchorMax = new Vector2(0, .72f);
+        rect.pivot = new Vector2(.5f, .5f); rect.sizeDelta = new Vector2(74, 0);
+        rect.anchoredPosition = new Vector2(48, 0);
         var hud = root.AddComponent<ChapterProgressHud>();
         hud.canvas = canvas;
         hud.group = root.AddComponent<CanvasGroup>();
@@ -44,23 +48,75 @@ public sealed class ChapterProgressHud : MonoBehaviour
 
     private void Build(RectTransform root)
     {
-        var plate = Make<Image>(root, "Plate", 0, 0, 1, 1); plate.color = Ink; plate.sprite = Circle(); plate.type = Image.Type.Sliced; plate.pixelsPerUnitMultiplier = 2.6f; plate.raycastTarget = false;
-        var line = Make<Image>(root, "Track", .07f, .62f, .69f, .67f); line.color = Track; line.raycastTarget = false;
+        var line = Make<Image>(root, "RouteShadow", .43f, .07f, .57f, .93f);
+        line.color = Ink; line.raycastTarget = false;
+        var rail = Make<Image>(root, "Route", .475f, .07f, .525f, .93f);
+        rail.color = Future; rail.raycastTarget = false;
+        fill = Make<Image>(rail.rectTransform, "Travelled", 0, 0, 1, 0);
+        fill.color = Done; fill.raycastTarget = false;
         for (int i = 0; i < nodes.Length; i++)
         {
-            float x = .07f + .155f * i;
-            var node = Make<Image>(root, "Chapter" + (i + 1), x - .05f, .32f, x + .05f, .97f);
-            node.sprite = Circle(); node.preserveAspect = true; node.raycastTarget = false;
+            float y = .07f + .86f * (i + 1) / 5f;
+            var node = Make<Image>(root, "Chapter" + (i + 1), .5f, y, .5f, y);
+            node.rectTransform.sizeDelta = new Vector2(40, 40);
+            node.sprite = Circle(); node.raycastTarget = false;
+            var inner = Make<Image>(node.rectTransform, "Destination", .16f, .16f, .84f, .84f);
+            inner.sprite = Circle(); inner.color = Ink; inner.raycastTarget = false;
             var number = Make<TextMeshProUGUI>(node.rectTransform, "Number", 0, 0, 1, 1);
-            Style(number, (i + 1).ToString(), 20); number.color = Ink;
+            Style(number, (i + 1).ToString(), 24); number.color = Color.white;
             nodes[i] = node;
         }
-        var bar = Make<Image>(root, "Bar", .03f, .06f, .71f, .20f); bar.color = Track; bar.raycastTarget = false;
-        fill = Make<Image>(bar.rectTransform, "Fill", 0, 0, 1, 1);
-        fill.sprite = Sprite.Create(Texture2D.whiteTexture, new Rect(0, 0, 4, 4), new Vector2(.5f, .5f));
-        fill.type = Image.Type.Filled; fill.fillMethod = Image.FillMethod.Horizontal; fill.color = Done; fill.raycastTarget = false;
-        caption = Make<TextMeshProUGUI>(root, "Percent", .72f, .02f, .98f, .98f);
-        Style(caption, "", 26); caption.color = new Color(1f, .95f, .82f); caption.alignment = TextAlignmentOptions.Center;
+        var ring = Make<Image>(root, "SharkMarker", .5f, .07f, .5f, .07f);
+        marker = ring.rectTransform; marker.sizeDelta = new Vector2(68, 68);
+        ring.sprite = Circle(); ring.color = new Color(1f, .88f, .49f); ring.raycastTarget = false;
+        var inset = Make<Image>(marker, "Inset", .08f, .08f, .92f, .92f);
+        inset.sprite = Circle(); inset.color = new Color(.08f, .21f, .28f); inset.raycastTarget = false;
+        var portrait = Make<Image>(marker, "Shark", .13f, .13f, .87f, .87f);
+        var catalog = Resources.Load<CosmeticVisualCatalog>("Cosmetics/Catalog");
+        if (catalog != null)
+            portrait.sprite = catalog.Find(CosmeticService.Current.Equipped(CosmeticSlot.Skin).visualKey)?.icon;
+        portrait.preserveAspect = true; portrait.raycastTarget = false;
+        if (portrait.sprite == null) { portrait.sprite = Circle(); portrait.color = Done; }
+
+        percentageLabel = Make<TextMeshProUGUI>(marker, "ChapterPercent", .5f, 0f, .5f, 0f);
+        Style(percentageLabel, "0%", 26f);
+        percentageLabel.color = Color.white;
+        percentageLabel.fontStyle = FontStyles.Bold;
+        percentageLabel.enableAutoSizing = true;
+        percentageLabel.fontSizeMin = 22f; percentageLabel.fontSizeMax = 26f;
+        percentageLabel.textWrappingMode = TextWrappingModes.NoWrap;
+        percentageLabel.overflowMode = TextOverflowModes.Truncate;
+        var percentMaterial = Resources.Load<Material>("UI/ArtCraft20261015/TextWhite");
+        if (percentMaterial != null) percentageLabel.fontSharedMaterial = percentMaterial;
+        percentageLabel.enabled = false;
+        ConfigurePercentagePlacement(marker, percentageOffset, percentageSize);
+    }
+
+    // The final HUD composition can bind the same label below an exact icon.
+    // This only moves this owned text, never the icon or gameplay progress.
+    public void ConfigurePercentagePlacement(RectTransform icon, Vector2 offset, Vector2 size)
+    {
+        if (percentageLabel == null || icon == null || icon.gameObject.scene != gameObject.scene) return;
+        percentageOffset = offset;
+        percentageSize = new Vector2(Mathf.Max(76f, size.x), Mathf.Max(32f, size.y));
+        renderValid=false;
+        var rect = percentageLabel.rectTransform;
+        if (icon == rect || icon.IsChildOf(rect)) return;
+        rect.SetParent(icon, false);
+        rect.anchorMin = rect.anchorMax = new Vector2(.5f, 0f);
+        rect.pivot = new Vector2(.5f, 1f);
+        rect.anchoredPosition = percentageOffset;
+        rect.sizeDelta = percentageSize;
+        rect.localScale = Vector3.one; rect.localRotation = Quaternion.identity;
+        percentageLabel.enabled = percentageVisible;
+    }
+
+    public static int ChapterPercent(float fraction, bool completed)
+    {
+        if (completed) return 100;
+        if (float.IsNaN(fraction) || float.IsInfinity(fraction)) return 0;
+        // Route proximity is not completion. Keep 100 exclusively for Completed.
+        return Mathf.Clamp(Mathf.FloorToInt(Mathf.Clamp01(fraction) * 100f), 0, 99);
     }
 
     private static T Make<T>(RectTransform parent, string name, float x0, float y0, float x1, float y1) where T : Component
@@ -75,7 +131,7 @@ public sealed class ChapterProgressHud : MonoBehaviour
     {
         var font = Resources.Load<TMP_FontAsset>("UI/CoastalRoundedJua SDF");
         if (font != null) text.font = font;
-        text.text = value; text.fontSize = size; text.alignment = TextAlignmentOptions.Center; text.raycastTarget = false;
+        MaterText.Set(text, value); text.fontSize = size; text.alignment = TextAlignmentOptions.Center; text.raycastTarget = false;
     }
 
     private static Sprite circle;
@@ -106,11 +162,17 @@ public sealed class ChapterProgressHud : MonoBehaviour
         if (progression == null) progression = FindFirstObjectByType<ChapterProgression>();
         if (player == null) player = FindFirstObjectByType<PlayerScript>();
         bool running = TimeManager.isGameRunning && !CanvasScript.isGameOver;
-        if (running && !wasRunning && progression != null && progression.Elapsed < .5f) { progress.Reset(); nextMeasure = 0f; }
-        if (!running && wasRunning) SaveBest();
+        if (running && !wasRunning && progression != null && progression.Elapsed < .5f) { progress.Reset(); nextMeasure = 0f;
+            var catalog = Resources.Load<CosmeticVisualCatalog>("Cosmetics/Catalog");
+            var portrait = marker.Find("Shark").GetComponent<Image>();
+            var icon = catalog != null ? catalog.Find(CosmeticService.Current.Equipped(CosmeticSlot.Skin).visualKey)?.icon : null;
+            if (icon != null) { portrait.sprite = icon; portrait.color = Color.white; } }
+        if (!running && wasRunning) SaveCurrentBest();
         wasRunning = running;
         bool completed = progression != null && progression.Completed;
-        if (group != null) group.alpha = running || completed ? 1f : 0f;
+        percentageVisible = running || completed;
+        if (group != null) group.alpha = percentageVisible ? 1f : 0f;
+        if (percentageLabel != null && percentageLabel.enabled != percentageVisible) percentageLabel.enabled = percentageVisible;
         if (!running && !completed) return;
         if (Time.unscaledTime >= nextMeasure || completed)
         {
@@ -119,28 +181,60 @@ public sealed class ChapterProgressHud : MonoBehaviour
             else if (ChapterRunProgress.TryMeasure(progression, player, out var reading)) progress.Update(reading, false);
         }
         Render(progression != null ? progression.chapter : 1, progress.Value);
-        if (completed) SaveBest();
+        if (completed) SaveCurrentBest();
     }
 
     private void Render(int chapter, float value)
     {
         chapter = Mathf.Clamp(chapter, 1, 5);
+        if(!layoutCanvas)layoutCanvas=GetComponentInParent<Canvas>();
+        var director=player?Chapter45Director.For(player):null;
+        int floor=director && director.chapter==chapter && director.route && director.route.segments!=null &&
+            director.CurrentSegment>=0 && director.CurrentSegment<director.route.segments.Length?director.CurrentFloor:0;
+        var key=(value,chapter,progression?progression.RunStage.Index:-1,floor,progression && progression.Completed,
+            MaterText.Language,SelectedHudLayout.Safe,layoutCanvas?layoutCanvas.scaleFactor:1f,((RectTransform)transform.parent).rect);
+        if(renderValid && rendered.Equals(key))return;
+        renderValid=true; rendered=key;
         for (int i = 0; i < nodes.Length; i++)
         {
             int n = i + 1;
-            nodes[i].color = n < chapter ? Done : n == chapter ? Color.white : Future;
-            nodes[i].rectTransform.localScale = Vector3.one * (n == chapter ? 1.25f : 1f);
+            nodes[i].color = n < chapter || n == chapter && value >= 1f ? Done : Future;
         }
-        fill.fillAmount = value;
-        int percent = Mathf.FloorToInt(value * 100f);
-        if (percent != lastPercent) { lastPercent = percent; caption.text = percent + "%"; }
+        float campaign = CampaignPosition(chapter, value);
+        fill.rectTransform.anchorMax = new Vector2(1, campaign);
+        marker.anchorMin = marker.anchorMax = new Vector2(.5f, Mathf.Lerp(.07f, .93f, campaign));
+        marker.anchoredPosition = Vector2.zero;
+        int percent = ChapterPercent(value, progression != null && progression.Completed);
+        if (percentageLabel != null && percent != lastPercentage)
+        {
+            lastPercentage = percent;
+            MaterText.SetFormat(percentageLabel, "{0}%", percent.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        var chapterCaption = FullUIHudChapterCaption.Refresh((RectTransform)transform, percentageLabel, progression, player);
+        FullUIHudPresentation.ChapterRoute((RectTransform)transform, nodes, fill, marker, percentageLabel, chapter, value, chapterCaption, progression != null && progression.Completed);
     }
 
-    private void SaveBest()
+    public static float CampaignPosition(int chapter, float value)
+        => (Mathf.Clamp(chapter, 1, 5) - 1 + Mathf.Clamp01(value)) / 5f;
+
+    public void SaveCurrentBest()
     {
-        if (progression != null) ChapterRunProgress.SaveBestIfHigher(progression.chapter, progress.Value);
+        if (progression != null) ChapterRunProgress.SaveBestIfHigher(progression.RunStage.Chapter>0?progression.RunStage:CampaignProgress.Stage(progression.chapter), progress.Value);
     }
 
-    private void OnApplicationPause(bool paused) { if (paused) SaveBest(); }
-    private void OnDestroy() => SaveBest();
+    private void OnApplicationPause(bool paused) { if (paused) SaveCurrentBest(); }
+    private void OnDisable()
+    {
+        renderValid=false;
+        percentageVisible = false;
+        if (percentageLabel != null) percentageLabel.enabled = false;
+    }
+
+    private void OnDestroy()
+    {
+        SaveCurrentBest();
+        // A later HUD composition may parent the owned text outside this root.
+        if (percentageLabel != null && !percentageLabel.transform.IsChildOf(transform))
+            Destroy(percentageLabel.gameObject);
+    }
 }

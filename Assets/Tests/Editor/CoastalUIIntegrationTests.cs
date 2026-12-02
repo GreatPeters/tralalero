@@ -9,9 +9,11 @@ using UnityEngine.UI;
 
 public sealed class CoastalUIIntegrationTests
 {
-    [TestCase("Noryangjin_MapTool_Mode_SR18")]
+    [TestCase("Noryangjin_MapTool_Mode_SR18_Revamp")]
     [TestCase("HighWay")]
     [TestCase("RestStop")]
+    [TestCase("Jamsil")]
+    [TestCase("ShoeTower")]
     public void SavedGameplayScreensUseCoastalArtAndRealBindings(string name)
     {
         var path="Assets/ShooterSurvival/Scenes/Tools/"+name+".unity";
@@ -21,9 +23,15 @@ public sealed class CoastalUIIntegrationTests
         {
             var canvas=scene.GetRootGameObjects().Single(g=>g.name=="Canvas");
             var upgrade=canvas.transform.Find("UI/Upgrade2");
-            Assert.That(upgrade.GetComponentsInChildren<UpgradeUI>(true).Select(c=>c.UpgradeId),Is.EquivalentTo(Enumerable.Range(1,10)));
+            var allUpgradeIds=upgrade.GetComponentsInChildren<UpgradeUI>(true).Select(c=>c.UpgradeId).ToArray();
+            var upgradeIds=allUpgradeIds.Where(id=>!UpgradeTables.IsRetiredUpgradeId(id)).ToArray();
+            int[] switchIds = { UpgradeTables.SwitchCooldownUpgradeId, UpgradeTables.SwitchDurationUpgradeId, UpgradeTables.SwitchPowerUpgradeId };
+            Assert.That(upgradeIds,Is.EquivalentTo(UpgradeTables.Ids.Except(switchIds).Where(id=>!ModeUpgradeCards.IsModeUpgrade(id)&&id!=UpgradeTables.MaxHealthDamageUpgradeId&&!CriticalUpgradeCards.IsCriticalUpgrade(id))),
+                "Mode, switch, gem and critical cards are created by CanvasScript.Start");
+            Assert.That(allUpgradeIds.Contains(UpgradeTables.RetiredLateralUpgradeId),Is.False,"Retired movement upgrade stays unavailable");
             var tabs=upgrade.GetComponent<HarborUpgradeTabs>();
-            Assert.That(AssetDatabase.GetAssetPath(tabs.activeSprite),Is.EqualTo(HarborGameUIInstaller.FaithfulPath+"ShopGoldButtonTrimmed.asset"));
+            Assert.That(tabs.activeSprite,Is.EqualTo(Resources.Load<Sprite>("UI/ArtCraft20261015/Primary")));
+            Assert.That(tabs.inactiveSprite,Is.EqualTo(Resources.Load<Sprite>("UI/ArtCraft20261015/Card")));
             foreach(var chapter in upgrade.GetComponentsInChildren<ChapterUpgradeCardUI>(true))
             {
                 Assert.That(chapter.rankPips.Length,Is.EqualTo(5));

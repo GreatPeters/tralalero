@@ -14,7 +14,7 @@ public sealed class HighwayAmbientTraffic : MonoBehaviour
     {
         if (route == null || !TimeManager.isGameRunning)
         {
-            foreach (var car in cars) if (car != null) car.gameObject.SetActive(false);
+            foreach (var car in cars) if (car != null && car.gameObject.activeSelf) car.gameObject.SetActive(false);
             distances = null;
             return;
         }
@@ -31,13 +31,19 @@ public sealed class HighwayAmbientTraffic : MonoBehaviour
             distances[i] -= (11 + i % 3 * 2) * Time.deltaTime * TimeManager.timeFactor;
             if (distances[i] < route.Distance - 30) distances[i] = route.Distance + 235 + i * 12;
             bool visible = distances[i] > 0 && distances[i] < route.length - 12 &&
-                           !Array.Exists(route.forks, f => distances[i] >= f.start - 40 && distances[i] <= f.end + 40);
-            cars[i].gameObject.SetActive(visible);
+                           !InFork(distances[i]);
+            if(cars[i].gameObject.activeSelf!=visible)cars[i].gameObject.SetActive(visible);
             if (!visible) continue;
             route.Sample(distances[i], false, out var center, out var forward);
             float lane = i % 2 == 0 ? -10.5f : -17.5f;
             cars[i].SetPositionAndRotation(center + Vector3.Cross(Vector3.up, forward) * lane + Vector3.up * .04f,
                                           Quaternion.LookRotation(-forward));
         }
+    }
+    private bool InFork(float distance)
+    {
+        foreach(var fork in route.forks)
+            if(distance>=fork.start-40 && distance<=fork.end+40)return true;
+        return false;
     }
 }

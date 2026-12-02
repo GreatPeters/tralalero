@@ -13,9 +13,19 @@ public sealed class HighwayRevisionMover : MonoBehaviour
     void OnDisable()
     {
         Active.Remove(this);
-        if(contactBurst)contactBurst.gameObject.SetActive(false);
+        HideTelegraphs();
+    }
+    public void HideTelegraphs()
+    {
+        if(laneMarker)laneMarker.gameObject.SetActive(false);
+        if(shadow)shadow.gameObject.SetActive(false);
+        if(bottleEdgeCue)bottleEdgeCue.gameObject.SetActive(false);
+        if(flightApproach)flightApproach.gameObject.SetActive(false);
         if(flightMarker)flightMarker.gameObject.SetActive(false);
         if(flightSource)flightSource.gameObject.SetActive(false);
+        if(contactBurst)contactBurst.gameObject.SetActive(false);
+        if(brakeSignal)brakeSignal.gameObject.SetActive(false);
+        if(crashPartner)crashPartner.gameObject.SetActive(false);
     }
     public enum Motion { Motorcycle, Zigzag, FlyingCar, Bottle, Roadster, TunnelTraffic }
     public Motion Kind { get; private set; }
@@ -26,9 +36,16 @@ public sealed class HighwayRevisionMover : MonoBehaviour
     HighwayChapter2Controller owner;
     float station, lane, speed, delay, age, maxHealth, patternSeed;
     float avoidanceCenter, bottleHold, shadowDelay;
+    BoxCollider hull;
+    Collider projectileCollider;
+    internal Collider ProjectileCollider => projectileCollider ? projectileCollider : projectileCollider=GetComponent<Collider>();
+    Transform motorcycleVisual;
+    Vector2 frontTire, rearTire;
+    NoryangjinRoadHeightFollower roadSurface;
+    Quaternion oldRotation;
+    float hullStation;
     Vector3 oldPosition, flightOrigin, target;
     TMP_Text healthNumber;
-    Camera healthCamera;
     Image healthBacking;
     const float BottleHitRadius=1.25f;
 
@@ -53,35 +70,24 @@ public sealed class HighwayRevisionMover : MonoBehaviour
         healthNumber.fontStyle=FontStyles.Bold;healthNumber.color=Color.white;healthNumber.textWrappingMode=TextWrappingModes.NoWrap;
         if(reference){healthNumber.font=reference.font;healthNumber.fontSharedMaterial=reference.fontSharedMaterial;}
         healthNumber.outlineWidth=.27f;healthNumber.outlineColor=new Color32(18,25,32,255);
-        healthCamera=Camera.main;
-        EnemyHealthReadoutLayout.Register(this,(TextMeshProUGUI)healthNumber);
+        EnemyHealthReadoutLayout.Register(this,(TextMeshProUGUI)healthNumber,healthBacking);
     }
-    void RefreshHealthNumber()
+    internal void RefreshHealthNumber()
     {
-        if(!healthNumber)return;
-        healthNumber.SetText("{0:0}",Mathf.CeilToInt(Health));
+        if(!healthNumber || !healthNumber.isActiveAndEnabled || !healthNumber.canvas || !healthNumber.canvas.isActiveAndEnabled)return;
+        int number=Mathf.CeilToInt(Health);
+        if(number==displayedNumber)return;
+        displayedNumber=number;
+        healthNumber.SetText("{0:0}",number);
         healthNumber.ForceMeshUpdate();
     }
-    void LateUpdate()
-    {
-        if(!healthNumber)return;
-        if(!healthCamera)healthCamera=Camera.main;
-        if(healthCamera)healthNumber.transform.parent.rotation=healthCamera.transform.rotation;
-        EnemyHealthReadoutLayout.Update(owner ? owner.Player : null);
-        if(!healthBacking)return;
-        bool visible=Health>0&&healthNumber.enabled;
-        healthBacking.enabled=visible;
-        if(!visible)return;
-        var bounds=EnemyHealthReadoutLayout.BackingBounds(healthNumber);
-        var rect=healthBacking.rectTransform;
-        rect.position=healthNumber.rectTransform.TransformPoint(bounds.center);
-        rect.rotation=healthNumber.transform.rotation;
-        rect.localScale=healthNumber.transform.localScale;
-        rect.sizeDelta=new Vector2(bounds.size.x,bounds.size.y);
-    }
+    int displayedNumber=int.MinValue;
     bool hit, crashed, branch;
     Transform shadow, bottleEdgeCue, flightMarker, flightSource, flightApproach;
     float flightMarkerUntil;
+    Transform laneMarker, mergeArrow;
+    bool aimLocked;
+    public const float FlightRadius=1.45f;
     Material shadowMaterial;
     Transform crashPartner, throwingArm, brakeSignal, contactBurst;
     static Transform Accent(Transform parent,string name,Material material,Vector3 scale,Vector3 pos,Quaternion rotation)
@@ -98,24 +104,36 @@ public sealed class HighwayRevisionMover : MonoBehaviour
         throwingArm=arm;bottleHold=Mathf.Clamp(hold,0,delay*.45f);
         shadowDelay=Mathf.Clamp(shadowStart,0,bottleHold);
         if(shadow&&shadowDelay>0)shadow.gameObject.SetActive(false);
-        if(arm)transform.position=flightOrigin=arm.TransformPoint(Vector3.forward*.66f);
+        if(arm)transform.position=flightOrigin=arm.position;
     }
     static Transform WaveStyleMarker(Transform parent,string name,Material fill,Material border,float width,float depth)
     {
         var zone=new GameObject(name).transform;zone.SetParent(parent,false);
-        Accent(zone,"Noryangjin danger fill",fill,new Vector3(width,.018f,depth),Vector3.zero,Quaternion.identity);
+        Accent(zone,"Noryangjin danger fill",fill,new Vector3(width,.004f,depth),Vector3.zero,Quaternion.identity);
         const float edge=.13f;
         for(int sign=-1;sign<=1;sign+=2)
         {
-            Accent(zone,"Edge",border,new Vector3(edge,.02f,depth),new Vector3(sign*(width-edge)*.5f,.015f,0),Quaternion.identity);
-            Accent(zone,"Edge",border,new Vector3(width,.02f,edge),new Vector3(0,.015f,sign*(depth-edge)*.5f),Quaternion.identity);
+            Accent(zone,"Edge",border,new Vector3(edge,.006f,depth),new Vector3(sign*(width-edge)*.5f,.003f,0),Quaternion.identity);
+            Accent(zone,"Edge",border,new Vector3(width-2*edge,.006f,edge),new Vector3(0,.003f,sign*(depth-edge)*.5f),Quaternion.identity);
         }
         zone.gameObject.SetActive(false);
         return zone;
     }
     public void PreparePool(Motion kind,Transform parent,Material warning,Material flightFill=null,Material flightBorder=null)
     {
-        Kind=kind;
+        Kind=kind;hull=GetComponent<BoxCollider>();oldRotation=transform.rotation;
+        if(kind is Motion.Roadster or Motion.TunnelTraffic or Motion.Zigzag)
+        {
+            laneMarker=WaveStyleMarker(parent,"Incoming "+kind+" lane",flightFill?flightFill:warning,flightBorder?flightBorder:warning,2.4f,2.1f);
+            if(kind==Motion.TunnelTraffic)
+            {
+                mergeArrow=new GameObject("Merge direction").transform;
+                mergeArrow.SetParent(laneMarker,false);
+                for(int side=-1;side<=1;side+=2)
+                    Accent(mergeArrow,"Chevron",flightBorder?flightBorder:warning,new Vector3(.10f,.006f,.65f),
+                        new Vector3(side*.19f,.006f,0),Quaternion.Euler(0,-side*40f,0));
+            }
+        }
         if(kind==Motion.FlyingCar)
         {
             brakeSignal=new GameObject("Overtaker visible hazard lamps").transform;brakeSignal.SetParent(transform,false);
@@ -129,7 +147,7 @@ public sealed class HighwayRevisionMover : MonoBehaviour
             for(int j=0;j<6;j++)
                 Accent(contactBurst,"Crack spark ray",warning,new Vector3(.11f,.1f,1.25f),Quaternion.Euler(-23f,60*j,0)*new Vector3(0,0,.95f),Quaternion.Euler(-23f,60*j,0));
             contactBurst.gameObject.SetActive(false);
-            flightMarker=WaveStyleMarker(parent,"Fixed flight landing warning",flightFill?flightFill:warning,flightBorder?flightBorder:warning,3.35f,5.8f);
+            flightMarker=WaveStyleMarker(parent,"Fixed flight landing warning",flightFill?flightFill:warning,flightBorder?flightBorder:warning,2f*FlightRadius,8f);
             flightSource=WaveStyleMarker(parent,"Opposite collision warning",flightFill?flightFill:warning,flightBorder?flightBorder:warning,3.35f,10f);
             flightApproach=new GameObject("Cross-traffic approach chevrons").transform;flightApproach.SetParent(parent,false);
             for(int i=0;i<2;i++)for(int sign=-1;sign<=1;sign+=2)
@@ -160,49 +178,123 @@ public sealed class HighwayRevisionMover : MonoBehaviour
     public void Begin(HighwayChapter2Controller chapter,Motion kind,float at,float lateral,float velocity,float warning,float seed)
     {
         owner=chapter;Kind=kind;station=at;lane=lateral;speed=velocity;delay=warning;age=0;patternSeed=seed;
-        branch=owner.Route.OnBypass;hit=crashed=Launched=false;bottleHold=shadowDelay=0;throwingArm=null;
+        branch=owner.Route.OnBypass;hit=crashed=Launched=aimLocked=false;bottleHold=shadowDelay=0;throwingArm=null;
         if(brakeSignal)brakeSignal.gameObject.SetActive(false);
         if(contactBurst)contactBurst.gameObject.SetActive(false);
         avoidanceCenter=(RouteFrame.Lane(owner.Player.transform.position,owner.Route.Distance)>=0?-1:1)*1.1f;
         maxHealth=Health=CampaignCombatRuntime.EnemyHealth(kind==Motion.Motorcycle?100:kind==Motion.TunnelTraffic?900:kind==Motion.Roadster?350:400);
         RefreshHealthNumber();
-        var box=GetComponent<BoxCollider>();box.enabled=kind!=Motion.Bottle;
+        hull=GetComponent<BoxCollider>();hull.enabled=kind!=Motion.Bottle;
         if(kind==Motion.Bottle)
         {
             owner.Route.Sample(station,branch,out var p,out var f);target=p+Vector3.Cross(Vector3.up,f)*lane+Vector3.up*.15f;
             flightOrigin=p+Vector3.Cross(Vector3.up,f)*22+Vector3.up*15;
-            shadow.gameObject.SetActive(true);shadow.position=target;
+            shadow.gameObject.SetActive(true);
+            GroundMarker(shadow,station,lane,branch);
             if(bottleEdgeCue)
-                bottleEdgeCue.SetPositionAndRotation(target-Vector3.Cross(Vector3.up,f)*Mathf.Sign(lane)*1.08f+Vector3.up*.023f,
+                bottleEdgeCue.SetPositionAndRotation(shadow.position-Vector3.Cross(Vector3.up,f)*Mathf.Sign(lane)*1.08f,
                     Quaternion.LookRotation(lane<0?-f:f));
             transform.position=flightOrigin;
         }
         else Place(station,lane);
         if(Kind==Motion.FlyingCar&&flightSource)
         {
-            owner.Route.Sample(HighwayChapter2Revision.FlyingCarCrashAt-5f,false,out var incomingDeck,out var incomingDirection);
-            flightSource.SetPositionAndRotation(incomingDeck+Vector3.Cross(Vector3.up,incomingDirection)*lane+Vector3.up*.15f,Quaternion.LookRotation(incomingDirection));
+            GroundMarker(flightSource,HighwayChapter2Revision.FlyingCarCrashAt-5f,lane,false);
             flightSource.gameObject.SetActive(true);
             if(flightApproach)
             {
-                // A direction cue, not a target indicator. Aim is still sampled
-                // exactly once at launch; it is not promised by this paint.
-                owner.Route.Sample(owner.Route.Distance+17f,branch,out var deck,out var heading);
-                flightApproach.SetPositionAndRotation(deck-Vector3.Cross(Vector3.up,heading)*2.0f+Vector3.up*.17f,Quaternion.LookRotation(heading));
+                GroundMarker(flightApproach,owner.Route.Distance+17f,-2f,branch);
                 flightApproach.gameObject.SetActive(true);
             }
         }
-        oldPosition=transform.position;
+        if(laneMarker || kind==Motion.Motorcycle)
+        {
+            float lead=GameSpeed.Effective+Time.deltaTime;
+            var route=owner.Route;
+            // Hull extents are world metres. Project the advancing road cross-section into the
+            // vehicle frame at the warning deadline before deciding if a late rental needs to wait.
+            route.Sample(route.Distance+owner.Player.ForwardMoveSpeed*lead,branch,out var playerCenter,out var playerHeading);
+            route.Sample(station-speed*Mathf.Max(0,lead-delay),branch,out var carCenter,out var carHeading);
+            float crossProjection=Mathf.Abs(Vector3.Dot(Vector3.Cross(Vector3.up,playerHeading),carHeading));
+            float nearest=Vector3.Dot(carCenter-playerCenter,carHeading)-crossProjection*HighwayChapter2Data.Value("laneWidth")*1.5f;
+            if(nearest<=hull.size.z*.5f+Mathf.Abs(hull.center.z)+owner.TrafficPlayerRadius)
+                delay=Mathf.Max(delay,lead);
+            if(mergeArrow)
+            {
+                mergeArrow.gameObject.SetActive(Merges(patternSeed));
+                mergeArrow.localRotation=Quaternion.Euler(0,Mathf.Sign(MergeDestination(lane)-lane)*90,0);
+            }
+            if(laneMarker)UpdateLaneMarker();
+        }
+        oldPosition=transform.position;oldRotation=transform.rotation;
     }
+    void GroundMarker(Transform marker,float at,float across,bool bypass)
+        => HighwayChapter2Revision.PoseRoadMark(owner.Route,marker,at,across,bypass);
+
+    float ZigzagLane(float moving)
+    {
+        float sign=Mathf.Sign(lane);
+        if(moving<.7f)return Mathf.Lerp(lane,avoidanceCenter+sign*.9f,moving/.7f);
+        return Mathf.Clamp(avoidanceCenter+sign*(.9f+2f*Mathf.Abs(Mathf.Sin((moving-.7f)*1.75f))),-4.5f,4.5f);
+    }
+    void UpdateLaneMarker()
+    {
+        float d=owner.Route.Distance;
+        float moving=Mathf.Max(0,age-delay), waiting=Mathf.Max(0,delay-age);
+        float v=owner.Player.ForwardMoveSpeed;
+        float toMeeting=Mathf.Max(0,(station-speed*moving-d+speed*waiting)/Mathf.Max(.1f,v+speed));
+        float x=lane;
+        if(Kind==Motion.TunnelTraffic) x=TunnelLane(Mathf.Max(0,age+toMeeting-delay));
+        if(Kind==Motion.Zigzag) x=ZigzagLane(Mathf.Max(0,age+toMeeting-delay));
+        GroundMarker(laneMarker,d+v*toMeeting,x,branch);
+        laneMarker.gameObject.SetActive(station-speed*moving+hull.size.z*.5f+owner.TrafficPlayerRadius>=d);
+    }
+    static bool Merges(float seed) => Mathf.RoundToInt(seed)%4<=1;
+    static float MergeDestination(float source) => source>1f?0f:HighwayChapter2Data.Value("laneWidth");
+    float TunnelLane(float moving) => Merges(patternSeed)
+        ? Mathf.Lerp(lane,MergeDestination(lane),Mathf.SmoothStep(0,1,(moving-1.15f)/1.35f)) : lane;
+
+    public static float FlightLockAge(float windup,float effectiveScale)
+        => Mathf.Max(0f,windup-.9f*effectiveScale);
+
+    void LockFlight()
+    {
+        aimLocked=true;
+        var route=owner.Route;
+        route.Sample(HighwayChapter2Revision.FlyingCarCrashAt,false,out var center,out var heading);
+        flightOrigin=center+Vector3.Cross(Vector3.up,heading)*lane+Vector3.up*.15f;
+        route.Sample(route.Distance,branch,out var here,out var f);
+        float across=Vector3.Dot(owner.Player.transform.position-here,Vector3.Cross(Vector3.up,f));
+        float v=owner.Player.ForwardMoveSpeed;
+        float releaseStation=route.Distance+v*Mathf.Max(0,delay-age);
+        LockedLaunchVelocity=RouteInterceptVelocity(route,flightOrigin,releaseStation,branch,across,v,speed,
+            out float intercept,out _,out var impactHeading);
+        // The incoming car crosses from the opposing carriageway to the far shoulder.
+        float vx=Vector3.Dot(LockedLaunchVelocity,Vector3.Cross(Vector3.up,impactHeading));
+        float halfRoad=HighwayChapter2Data.Value("laneWidth")*1.5f+FlightRadius;
+        float a=Mathf.Max(0,intercept+(-halfRoad-across)/Mathf.Max(.1f,vx));
+        float b=Mathf.Max(a+.05f,intercept+(halfRoad-across)/Mathf.Max(.1f,vx));
+        var mid=flightOrigin+LockedLaunchVelocity*((a+b)*.5f);
+        float at=route.NearestDistance(mid);
+        route.Sample(at,branch,out var road,out var axis);
+        GroundMarker(flightMarker,at,Vector3.Dot(mid-road,Vector3.Cross(Vector3.up,axis)),branch);
+        Vector3 normal=flightMarker.up;
+        var tangent=Vector3.ProjectOnPlane(LockedLaunchVelocity,normal);
+        flightMarker.rotation=Quaternion.LookRotation(tangent,normal);
+        flightMarker.localScale=new Vector3(1f,1f,(b-a)*tangent.magnitude/8f);
+        flightMarker.gameObject.SetActive(true);
+        flightMarkerUntil=delay+b;
+    }
+
     public void Step(float dt,Vector3 previousPlayer)
     {
-        if(!owner||owner.Player.currentHealth<=0||!TimeManager.isGameRunning||GameSpeed.ModalPaused)return;
+        if(!isActiveAndEnabled||!owner||!owner.Running||owner.Player.currentHealth<=0||!TimeManager.isGameRunning||GameSpeed.ModalPaused)return;
         age+=dt;var player=owner.Player;
         if(Kind==Motion.Bottle)
         {
             if(throwingArm)
             {
-                flightOrigin=throwingArm.TransformPoint(Vector3.forward*.66f);
+                flightOrigin=throwingArm.position;
                 if(age>=bottleHold)throwingArm=null; // launch position freezes when the hand lets go
             }
             float u=Mathf.Clamp01((age-bottleHold)/Mathf.Max(.01f,delay-bottleHold));
@@ -229,6 +321,7 @@ public sealed class HighwayRevisionMover : MonoBehaviour
         }
         else if(Kind==Motion.FlyingCar)
         {
+            if(!aimLocked && age+dt>=FlightLockAge(delay,GameSpeed.Effective))LockFlight();
             if(age<delay)
             {
                 if(brakeSignal)brakeSignal.gameObject.SetActive(age>=.18f&&age<.49f||age>=.72f&&age<1.03f);
@@ -251,20 +344,7 @@ public sealed class HighwayRevisionMover : MonoBehaviour
                     if(flightSource)flightSource.gameObject.SetActive(false);
                     if(flightApproach)flightApproach.gameObject.SetActive(false);
                     if(brakeSignal)brakeSignal.gameObject.SetActive(false);
-                    owner.Route.Sample(HighwayChapter2Revision.FlyingCarCrashAt,false,out var crashCentre,out var crashHeading);
-                    flightOrigin=crashCentre+Vector3.Cross(Vector3.up,crashHeading)*lane+Vector3.up*.15f;
-                    // Constant-speed intercept at release, then immutable straight flight.
-                    var route=owner.Route;
-                    route.Sample(route.Distance,route.OnBypass,out var releaseCentre,out var releaseHeading);
-                    float releaseLane=Vector3.Dot(player.transform.position-releaseCentre,Vector3.Cross(Vector3.up,releaseHeading));
-                    // Only the release-time snapshot follows the road curve. The projectile never does.
-                    LockedLaunchVelocity=RouteInterceptVelocity(route,flightOrigin,route.Distance,route.OnBypass,releaseLane,
-                        player.ForwardMoveSpeed,speed,out float intercept,out var impact,out var impactHeading);
-                    if(flightMarker)
-                    {
-                        flightMarker.SetPositionAndRotation(impact-Vector3.up*.19f,Quaternion.LookRotation(impactHeading));
-                        flightMarker.gameObject.SetActive(true);flightMarkerUntil=delay+intercept+.12f;
-                    }
+                    oldPosition=flightOrigin;
                     if(crashPartner)crashPartner.gameObject.SetActive(false);
                     if(contactBurst){contactBurst.position=flightOrigin+Vector3.up*.52f;contactBurst.gameObject.SetActive(true);}
                     owner.feedback?.Shatter(flightOrigin);
@@ -277,8 +357,13 @@ public sealed class HighwayRevisionMover : MonoBehaviour
                 // Velocity is written once. No player/route position is sampled during flight.
                 transform.position=flightOrigin+LockedLaunchVelocity*(age-delay);
                 transform.Rotate(new Vector3(120,180,45)*dt,Space.Self);
-                Contact(previousPlayer,.35f,1.45f);
-                if(flightMarker&&age>=flightMarkerUntil)flightMarker.gameObject.SetActive(false);
+                Contact(previousPlayer,.35f,FlightRadius);
+                if(flightMarker && flightMarker.gameObject.activeSelf)
+                {
+                    owner.Route.Sample(owner.Route.Distance,branch,out _,out var heading);
+                    bool passed=Vector3.Dot(transform.position-player.transform.position,heading)<-FlightRadius;
+                    if(age>=flightMarkerUntil || passed)flightMarker.gameObject.SetActive(false);
+                }
                 if(age>delay+3.5f)Retire();
             }
         }
@@ -292,35 +377,28 @@ public sealed class HighwayRevisionMover : MonoBehaviour
                 lateral=lane+(.29f*Mathf.Sin(moving*2.15f+patternSeed)+.13f*Mathf.Sin(moving*4.3f+patternSeed));
             }
             else if(Kind==Motion.TunnelTraffic)
-            {
-                // A staggered zipper. Only one car in each group commits to the merge;
-                // the late car holds its lane rather than crossing the first car's escape path.
-                int slot=Mathf.RoundToInt(patternSeed);
-                bool merge=(slot%4)==1 || (slot%4)==0;
-                if(merge)
-                {
-                    float laneWidth=HighwayChapter2Data.Value("laneWidth");
-                    float dest=lane>1f?0f:laneWidth;
-                    lateral=Mathf.Lerp(lane,dest,Mathf.SmoothStep(0,1,Mathf.Clamp01((moving-1.15f)/1.35f)));
-                }
-            }
+                lateral=TunnelLane(moving);
             else if(Kind==Motion.Zigzag)
             {
-                float sign=Mathf.Sign(lane);
-                if(moving<.7f)lateral=Mathf.Lerp(lane,avoidanceCenter+sign*.9f,moving/.7f);
-                else
-                {
-                    if(!crashed){crashed=true;owner.feedback?.Dust(transform.position);}
-                    // Cars swerve away from the occupied side, meet bumper-to-bumper,
-                    // then continuously bounce out. The far outside lane remains open.
-                    lateral=Mathf.Clamp(avoidanceCenter+sign*(.9f+2f*Mathf.Abs(Mathf.Sin((moving-.7f)*1.75f))),-4.5f,4.5f);
-                }
+                if(moving>=.7f&&!crashed){crashed=true;owner.feedback?.Dust(transform.position);}
+                lateral=ZigzagLane(moving);
             }
-            Place(station-speed*moving,lateral);
-            if(moving>0)Contact(previousPlayer,Kind==Motion.Motorcycle?.2f:.3f,Kind==Motion.Motorcycle?1.03f:1.2f);
+            if(laneMarker)UpdateLaneMarker();
+            float nextStation=station-speed*moving;
+            if(Kind==Motion.TunnelTraffic && owner.Revision && owner.Revision.RubbleBlocksTraffic &&
+               HighwayExcavatorEncounter.TouchesSpan(hullStation,nextStation,314f-hull.size.z*.5f,318.1f+hull.size.z*.5f))
+            {Retire();return;}
+            Place(nextStation,lateral);
+            if(moving>0 && !hit && SweptHullContact(previousPlayer,player.transform.position,owner.TrafficPlayerRadius))
+            {
+                hit=true;
+                if(Kind==Motion.Motorcycle)owner.TryApplyFastTrafficImpact(player,player.MaxHealth*.2f);
+                else player.ApplyDamage(player.MaxHealth*.3f,PlayerDamageCause.Traffic);
+                Retire();
+            }
             if(age>delay+18f || station-speed*moving<owner.Route.Distance-18)Retire();
         }
-        oldPosition=transform.position;
+        oldPosition=transform.position;oldRotation=transform.rotation;
     }
     public static Vector3 InterceptVelocity(Vector3 from,Vector3 target,Vector3 velocity,float speed)
         =>(target+velocity*InterceptTime(from,target,velocity,speed)-from).normalized*speed;
@@ -351,7 +429,74 @@ public sealed class HighwayRevisionMover : MonoBehaviour
         return Mathf.Clamp(intercept,.1f,3f);
     }
     void Place(float d,float lateral)
-    {owner.Route.Sample(d,branch,out var p,out var f);transform.SetPositionAndRotation(p+Vector3.Cross(Vector3.up,f)*lateral+Vector3.up*.15f,Quaternion.LookRotation(Kind==Motion.FlyingCar?f:-f));}
+    {
+        hullStation=d;
+        owner.Route.Sample(d,branch,out var p,out var f);
+        float lift=Kind==Motion.Motorcycle?0:.15f;
+        transform.SetPositionAndRotation(p+Vector3.Cross(Vector3.up,f)*lateral+Vector3.up*lift,Quaternion.LookRotation(Kind==Motion.FlyingCar?f:-f));
+        if (motorcycleVisual) GroundMotorcycle(d, lateral);
+    }
+    internal void ConfigureMotorcycleTires(Transform visual, Vector2 front, Vector2 rear, NoryangjinRoadHeightFollower surface)
+    {
+        motorcycleVisual = visual;
+        frontTire = front;
+        rearTire = rear;
+        roadSurface = surface;
+    }
+    void GroundMotorcycle(float d, float lateral)
+    {
+        float Height(Vector2 tire)
+        {
+            // The motorcycle faces toward decreasing route distance.
+            float stationAtTire = d - tire.y;
+            float overlay = HighwayChapter2Revision.PavementHeight(stationAtTire, lateral - tire.x, branch);
+            var point = transform.TransformPoint(new Vector3(tire.x, 0f, tire.y));
+            if (overlay == 0f && roadSurface && roadSurface.TryProjectPosition(point, transform.forward, out var supported))
+                return supported.y - roadSurface.FootOffset - point.y;
+            return owner.Route.Point(stationAtTire, branch).y + overlay - point.y;
+        }
+        float front = Height(frontTire), rear = Height(rearTire);
+        float wheelbase = frontTire.y - rearTire.y;
+        float pitch = -Mathf.Atan2(front - rear, wheelbase) * Mathf.Rad2Deg;
+        float height = Mathf.Lerp(rear, front, -rearTire.y / wheelbase);
+        motorcycleVisual.SetLocalPositionAndRotation(Vector3.up * height, Quaternion.AngleAxis(pitch, Vector3.right));
+    }
+    public void ClearRubbleOverlap()
+    {
+        if(hull && hullStation+hull.size.z*.5f>=314f && hullStation-hull.size.z*.5f<=318.1f)Retire();
+    }
+
+    bool SweptHullContact(Vector3 before,Vector3 after,float radius)
+    {
+        Vector3 a=Quaternion.Inverse(oldRotation)*(before-oldPosition);
+        Vector3 b=Quaternion.Inverse(transform.rotation)*(after-transform.position);
+        // Clip the segment to the same deck before the horizontal Minkowski sum.
+        float enter=0,exit=1;
+        if(!ClipAxis(a.y,b.y,2f,ref enter,ref exit))return false;
+        Vector3 start=Vector3.Lerp(a,b,enter)-hull.center,end=Vector3.Lerp(a,b,exit)-hull.center;
+        var half=hull.size*.5f;
+        bool Slab(float x,float z)
+        {
+            float lo=0,hi=1;
+            return ClipAxis(start.x,end.x,x,ref lo,ref hi) && ClipAxis(start.z,end.z,z,ref lo,ref hi);
+        }
+        if(Slab(half.x+radius,half.z)||Slab(half.x,half.z+radius))return true;
+        for(int x=-1;x<=1;x+=2)
+        for(int z=-1;z<=1;z+=2)
+        {
+            var corner=new Vector3(x*half.x,0,z*half.z);
+            if(HighwayOncomingTraffic.SweptContact(start-corner,end-corner,radius))return true;
+        }
+        return false;
+    }
+    static bool ClipAxis(float a,float b,float extent,ref float enter,ref float exit)
+    {
+        float delta=b-a;
+        if(Mathf.Abs(delta)<.00001f)return Mathf.Abs(a)<=extent;
+        float low=(-extent-a)/delta,high=(extent-a)/delta;
+        enter=Mathf.Max(enter,Mathf.Min(low,high));exit=Mathf.Min(exit,Mathf.Max(low,high));
+        return enter<=exit;
+    }
     void Contact(Vector3 previousPlayer,float fraction,float radius)
     {
         if(hit)return;
@@ -374,6 +519,6 @@ public sealed class HighwayRevisionMover : MonoBehaviour
         if(Health<=0){owner.feedback?.Dust(transform.position);AccountProgressRuntime.EnemyDefeated(bullet.DirectPlayerOwner);Retire();}
         return true;
     }
-    void Retire(){if(flightApproach)flightApproach.gameObject.SetActive(false);if(bottleEdgeCue)bottleEdgeCue.gameObject.SetActive(false);if(flightMarker)flightMarker.gameObject.SetActive(false);if(shadow)shadow.gameObject.SetActive(false);if(crashPartner)crashPartner.gameObject.SetActive(false);gameObject.SetActive(false);}
-    void OnDestroy(){if(flightApproach)Destroy(flightApproach.gameObject);if(bottleEdgeCue)Destroy(bottleEdgeCue.gameObject);if(flightSource)Destroy(flightSource.gameObject);if(flightMarker)Destroy(flightMarker.gameObject);if(shadow)Destroy(shadow.gameObject);if(shadowMaterial)Destroy(shadowMaterial);if(crashPartner)Destroy(crashPartner.gameObject);}
+    void Retire(){HideTelegraphs();gameObject.SetActive(false);}
+    void OnDestroy(){if(laneMarker)Destroy(laneMarker.gameObject);if(contactBurst)Destroy(contactBurst.gameObject);if(flightApproach)Destroy(flightApproach.gameObject);if(bottleEdgeCue)Destroy(bottleEdgeCue.gameObject);if(flightSource)Destroy(flightSource.gameObject);if(flightMarker)Destroy(flightMarker.gameObject);if(shadow)Destroy(shadow.gameObject);if(shadowMaterial)Destroy(shadowMaterial);if(crashPartner)Destroy(crashPartner.gameObject);}
 }

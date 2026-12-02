@@ -35,7 +35,11 @@ namespace IndianOceanAssets.ShooterSurvival
         public Vector3 AuthoredThrowDirection => Vector3.ProjectOnPlane(-transform.forward, Vector3.up).normalized;
 
         private float _health;
+        private float authoredDamage, authoredHealth;
         public float CurrentHealth => _health;
+        public float MaximumHealth { get; private set; }
+        public EnemyTier Tier => enemyTier;
+        private bool contactConsumed;
         public bool IsDead => isDead;
         public float AttackDamage => _damage;
         private float _damage;
@@ -50,9 +54,15 @@ namespace IndianOceanAssets.ShooterSurvival
         private PlayerScript playerScript;
         private Animator enemyAnimator;
         private EnemyEventController eventController;
+        private BossCombatant boss;
         private FatManCratePose cratePose;
         private AudioSource audioSource;
         private TextMeshProUGUI healthText;
+        private UnityEngine.UI.Image healthBacking;
+        private string lastDisplayedHp;
+        private Canvas healthCanvas;
+        private HighwayVehicleEnemy vehicleLabelOwner;
+        private bool healthTextPending;
 
         private Transform projectileParent;
         private Vector3 projectileLocalPosition;
@@ -69,8 +79,23 @@ namespace IndianOceanAssets.ShooterSurvival
             audioSource = GetComponent<AudioSource>();
             enemyAnimator = GetComponentInChildren<Animator>();
             eventController = GetComponent<EnemyEventController>();
+            boss = GetComponent<BossCombatant>();
             cratePose = GetComponent<FatManCratePose>();
             healthText = GetComponentInChildren<TextMeshProUGUI>(true);
+            if (healthText != null)
+            {
+                healthCanvas = healthText.GetComponentInParent<Canvas>(true);
+                vehicleLabelOwner = GetComponent<HighwayVehicleEnemy>();
+                var backing = new GameObject("Health contrast", typeof(RectTransform), typeof(UnityEngine.UI.Image));
+                backing.transform.SetParent(healthText.transform.parent, false);
+                backing.transform.SetSiblingIndex(healthText.transform.GetSiblingIndex());
+                healthBacking = backing.GetComponent<UnityEngine.UI.Image>();
+                healthBacking.sprite = HarborSettingsStyle.Rounded;
+                healthBacking.type = UnityEngine.UI.Image.Type.Sliced;
+                healthBacking.color = new Color(.025f, .045f, .08f, .64f);
+                healthBacking.raycastTarget = false;
+                EnemyHealthReadoutLayout.Register(this, healthText, healthBacking, playerScript);
+            }
             if (Application.isPlaying && enemyData != null)
                 EnemyHitEffectPool.Prewarm(enemyData.enemyHitVFX);
 
@@ -86,6 +111,7 @@ namespace IndianOceanAssets.ShooterSurvival
         private void OnEnable()
         {
             isDead = false;
+            contactConsumed = false;
             hasThrown = false;
             rewardPlayerScore = true;
 
@@ -103,7 +129,9 @@ namespace IndianOceanAssets.ShooterSurvival
             if (healthText != null)
             {
                 healthText.enabled = true;
+                lastDisplayedHp = null;
                 RefreshHealthText();
+                EnemyHealthReadoutLayout.Invalidate();
             }
 
             ResetHeldProjectile();
@@ -150,9 +178,12 @@ namespace IndianOceanAssets.ShooterSurvival
             if (isDead)
                 return;
 
-            if (other.CompareTag("Player"))
+            var contactPlayer = other.GetComponentInParent<PlayerScript>();
+            if (contactPlayer != null && other.GetComponentInParent<ExtraHelpBuffScript>() == null)
             {
-                if(other.GetComponent<PlayerScript>()==playerScript)ResolvePlayerContact();
+                if (contactPlayer == playerScript && other.GetComponentInParent<WeaponScript>() == null &&
+                    (!TryGetComponent<DockForemanEncounter>(out var dock) || dock.IncludesBossLane(contactPlayer.transform.position)))
+                    ResolvePlayerContact();
                 return;
             }
 
@@ -172,6 +203,8 @@ namespace IndianOceanAssets.ShooterSurvival
                 EnemyDeath();
         }
 
+        private void OnCollisionEnter(Collision collision) => OnTriggerEnter(collision.collider);
+
         public void RetireAfterUnrewardedContact()
         {
             rewardPlayerScore = false;
@@ -190,14 +223,18 @@ namespace IndianOceanAssets.ShooterSurvival
 
         private void ResolvePlayerContact()
         {
-            if(playerScript==null||playerScript.currentHealth<=0)return;
+            if(playerScript==null||playerScript.currentHealth<=0||_health<=0||contactConsumed)return;
+            if(Application.isPlaying && (!TimeManager.isGameRunning || GameSpeed.ModalPaused))return;
             if (!Chapter45Director.CanActorContact(playerScript, transform)) return;
+            var auction = GetComponentInParent<NoryangjinAuctionHoldout>();
+            if (auction != null && auction.ResolveContact(this, playerScript)) return;
             if (TryGetComponent<Chapter45AudienceContact>(out var audience) && audience.Contact(playerScript)) return;
             if (TryGetComponent<Chapter45RoleAction>(out var mallRole) && mallRole.ContactPlayer(playerScript)) return;
             bool isVehicle = TryGetComponent<HighwayVehicleEnemy>(out var vehicle);
             if (isVehicle && vehicle.FastContact) rewardPlayerScore = false;
             if (isVehicle && vehicle.ResolveFastContact(playerScript)) return;
             if(TryGetComponent<HighwayEncounterMember>(out var member)&&!member.AcceptPhysicalContact(this))return;
+            contactConsumed = true; // one HP exchange per combat life, shared by physics and row gate
             rewardPlayerScore = false;
 
             if (playerScript.currentHealth > _health)
@@ -210,9 +247,11 @@ namespace IndianOceanAssets.ShooterSurvival
             }
 
             float playerHealth = playerScript.currentHealth;
-            // Preserve the unclipped incoming vehicle health for shield qualification even at low HP.
+            // Preserve the full incoming health of this boss and vehicles for protection rules.
+            float incomingHealth = _health;
             if (!isVehicle) _health -= playerHealth;
-            float applied = playerScript.ApplyDamage(isVehicle ? _health : playerHealth,PlayerDamageCause.EnemyContact);
+            float applied = playerScript.ApplyDamage(isVehicle || TryGetComponent<DockForemanEncounter>(out _)
+                ? incomingHealth : playerHealth, PlayerDamageCause.EnemyContact);
             if (isVehicle) _health -= applied;
             if (vehicle != null && applied <= 0 && playerScript.currentHealth > 0) _health = 0;
             RefreshHealthText();
@@ -229,13 +268,13 @@ namespace IndianOceanAssets.ShooterSurvival
         public bool TryResolveHelperContact(ExtraHelpBuffScript extraHelp)
         {
             if (isDead || _health <= 0f || extraHelp == null ||
-                extraHelp.helpType != HelpType.Tungtungtung || extraHelp.currentHealth <= 0f)
+                !extraHelp.CanReceiveContact)
                 return false;
             if (!Chapter45Director.CanHelperContact(extraHelp, transform)) return false;
             rewardPlayerScore = false;
             ExchangeContactHealth(ref _health, ref extraHelp.currentHealth);
             RefreshHealthText();
-            if (_health <= 0f) EnemyDeath();
+            if (_health <= 0f) CompleteDeath(true);
             return true;
         }
 
@@ -251,54 +290,78 @@ namespace IndianOceanAssets.ShooterSurvival
         // trigger hits keep the same damage, reactions and reward transaction.
         internal void ReceiveBulletDamage(BulletScript projectile)
         {
-            if (projectile != null && !projectile.CanHitTarget(transform)) return;
+            if (isDead || _health <= 0f) return;
+            if (projectile != null && !projectile.TryClaimCombatHit(this)) return;
             GameAudioService.PlayAt(GameSound.EnemyHit, transform.position);
             EnemyHitEffectPool.Play(enemyData.enemyHitVFX, hitPosition);
 
             float damage = projectile != null && projectile.HasDamagePayload ? projectile.LaunchDamage : playerScript.currentDamage;
             if (TryGetComponent<RestStopEnemyBehavior>(out var behavior))
                 damage = behavior.ModifyIncomingDamage(damage, projectile != null ? projectile.transform.position : playerScript.transform.position);
-            if (enemyTier == EnemyTier.Boss && UpgradeStatManager.S != null)
-            {
-                damage = UpgradeStatManager.S.ApplyToBase(
-                    UpgradeStatManager.UpgradeType.BOSS_DAMAGE,
-                    damage);
-            }
+            TryGetComponent<Chapter45RoleAction>(out var roleAction);
+            var formation = roleAction != null && roleAction.encounter != null
+                ? roleAction.encounter.GetComponent<Chapter45CombatFormation>() : null;
+            if (formation != null) damage = formation.ModifyDamage(this, projectile, damage);
+            if (roleAction != null) damage *= roleAction.IncomingDamageMultiplier;
+            damage = BossDamageRules.IncomingProjectile(this, damage);
 
-            DamagePopupFX.Show(hitPosition.position + Vector3.up * 1.5f, damage);
-            _health -= damage;
+            if (damage <= 0f || float.IsNaN(damage) || float.IsInfinity(damage)) return;
+            // Keep the advertised fraction exact: boss/formation multipliers
+            // affect ordinary damage, not this separate maximum-health bonus.
+            float shatter = projectile != null ? projectile.MaxHealthBonusDamage(MaximumHealth) : 0f;
+            float appliedDamage = Mathf.Min(_health, damage + shatter);
+            DamagePopupFX.EnemyHit((hitPosition != null ? hitPosition.position : transform.position) + Vector3.up * 1.5f,
+                damage, shatter, appliedDamage, projectile != null && projectile.IsCriticalShot);
+            _health -= appliedDamage;
+            projectile?.ReportEnemyDamage(this, appliedDamage);
             if (TryGetComponent<HighwayVehicleEnemy>(out var hitVehicle)) hitVehicle.ProjectileHit?.Invoke(hitVehicle, projectile);
             if (_health > 0f)
             {
                 if(TryGetComponent<HighwayEnemyAnimation>(out var reaction))reaction.ReactToHit();
+                if(TryGetComponent<Chapter45HitReaction>(out var chapterReaction))chapterReaction.ReactToHit();
                 if(TryGetComponent<NoryangjinMerchant>(out var merchantReaction))merchantReaction.ReactToHit();
                 RefreshHealthText();
                 return;
             }
 
             _health = 0f;
+            IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.EnemyDefeated(projectile != null ? projectile.DirectPlayerOwner : null);
+            AccountProgressRuntime.EnemyDefeated(projectile != null ? projectile.DirectPlayerOwner : null);
+            Chapter45ResponseRewards.EnemyKilled(this, projectile);
             RefreshHealthText();
-            EnemyDeath();
+            CompleteDeath(true);
         }
 
         // Shared combat transaction for vehicle chain explosions; normal bullets still use ReceiveBulletDamage.
-        public void ReceiveVehicleDamage(float damage)
+        public void ReceiveVehicleDamage(float damage, BulletScript source = null)
         {
-            if (isDead || damage <= 0 || float.IsNaN(damage) || float.IsInfinity(damage)) return;
+            if (isDead || _health <= 0f || damage <= 0 || float.IsNaN(damage) || float.IsInfinity(damage)) return;
+            if (source != null && !source.TryClaimCombatHit(this)) return;
+            if (source != null) damage = BossDamageRules.IncomingProjectile(this, damage);
+            float appliedDamage = Mathf.Min(_health, damage);
             _health = Mathf.Max(0, _health - damage);
-            DamagePopupFX.Show((hitPosition != null ? hitPosition.position : transform.position) + Vector3.up, damage);
+            source?.ReportEnemyDamage(this, appliedDamage);
+            DamagePopupFX.Show((hitPosition != null ? hitPosition.position : transform.position) + Vector3.up, appliedDamage);
             RefreshHealthText();
-            if (_health <= 0) EnemyDeath();
+            if (_health <= 0)
+            {
+                IndianOceanAssets.ShooterSurvival.LevelUp.LevelUpRuntime.EnemyDefeated(source != null ? source.DirectPlayerOwner : null);
+            AccountProgressRuntime.EnemyDefeated(source != null ? source.DirectPlayerOwner : null);
+                Chapter45ResponseRewards.EnemyKilled(this, source);
+                CompleteDeath(true);
+            }
         }
 
-        public void EnemyDeath()
+        public void EnemyDeath() => CompleteDeath(false);
+
+        private void CompleteDeath(bool killedByDamage)
         {
             if (isDead)
                 return;
 
             isDead = true;
             GameAudioService.PlayAt(GameSound.EnemyDeath, transform.position);
-            if(dropBonusAltar)SpawnBonusAltar();
+            if(dropBonusAltar && !ReplayFeaturePolicy.SuppressCampaignWrites)SpawnBonusAltar();
 
             Collider enemyCollider = GetComponent<Collider>();
             if (enemyCollider != null)
@@ -312,13 +375,20 @@ namespace IndianOceanAssets.ShooterSurvival
                 enemyAnimator.Play(ForwardEnemyAnimationContract.Die, 0, 0f);
             StartCoroutine(DeathFlow());
 
-            if (rewardPlayerScore)
+            if (rewardPlayerScore && !ReplayFeaturePolicy.SuppressCampaignWrites)
                 playerScript.playerScore += enemyData.scoreUponDeath;
             rewardPlayerScore = false;
 
-            int baseCoin=placementCoinReward>=0?placementCoinReward:CoinDropUtility.GetCoinAmount(enemyTier);
+            // Traffic contact/cleanup is not an earned combat kill; other chapters keep their reward path.
+            int baseCoin=ReplayFeaturePolicy.SuppressCampaignWrites || (vehicle != null && !killedByDamage) ? 0 : (placementCoinReward>=0?placementCoinReward:CoinDropUtility.GetCoinAmount(enemyTier));
             int coinAmount = baseCoin>0?CoinDropUtility.ApplyCoinBonus(baseCoin):0;
             if(TryGetComponent<NoryangjinMerchant>(out var merchant))merchant.SpawnDeathCoins(coinAmount);
+            else if(vehicle!=null&&vehicle.group==HighwayChapter2Revision.LateDecisionRow&&vehicle.laneIndex>1.9f)
+            {
+                // The same bonus-adjusted total is spread across three native pickups behind the truck.
+                for(int i=0;i<3;i++)
+                    CoinDropUtility.SpawnWorldCoinDrop(transform.position-transform.forward*(i*2.1f),coinAmount/3+(i<coinAmount%3?1:0));
+            }
             else CoinDropUtility.SpawnWorldCoinDrop(transform.position, coinAmount);
         }
 
@@ -332,7 +402,18 @@ namespace IndianOceanAssets.ShooterSurvival
             if (altar.GetComponent<RuntimeBonusWall>() == null)
                 altar.AddComponent<RuntimeBonusWall>();
 
+            CampaignRunContinuation.TrackSpawn(altar, "altar", this);
             return altar;
+        }
+
+        internal GameObject RecreateAltarForContinuation() => SpawnBonusAltar();
+
+        internal void ResumeAfterContinuation()
+        {
+            RefreshHealthText();
+            if (isDead) { if (healthText != null) healthText.enabled = false; gameObject.SetActive(false); return; }
+            if (hasThrown && !projectileReleased && !UsesCrateMotion && !highwayReleaseQueued && isActiveAndEnabled)
+                StartCoroutine(ReleaseProjectileAfterDelay(true));
         }
 
         private IEnumerator DeathFlow()
@@ -350,8 +431,9 @@ namespace IndianOceanAssets.ShooterSurvival
 
         public void ApplyStat(float damage, float health, EnemyTier tier)
         {
-            _damage = damage;
-            _health = health;
+            authoredDamage = damage; authoredHealth = health;
+            _damage = CampaignCombatRuntime.EnemyDamage(damage);
+            _health = MaximumHealth = CampaignCombatRuntime.EnemyHealth(health);
             enemyTier = tier;
 
             if (healthText == null)
@@ -360,10 +442,34 @@ namespace IndianOceanAssets.ShooterSurvival
             RefreshHealthText();
         }
 
+        public void RefreshCampaignTuning()
+        {
+            if (authoredHealth <= 0f) return;
+            float ratio = MaximumHealth > 0f ? Mathf.Clamp01(_health / MaximumHealth) : 1f;
+            _damage = CampaignCombatRuntime.EnemyDamage(authoredDamage);
+            MaximumHealth = CampaignCombatRuntime.EnemyHealth(authoredHealth);
+            _health = MaximumHealth * ratio;
+            RefreshHealthText();
+        }
+
         private void RefreshHealthText()
         {
-            if (healthText != null)
-                healthText.text = _health.ToString("F0");
+            if (!healthText) return;
+            string value = _health.ToString("F0");
+            if (lastDisplayedHp == value) return;
+            lastDisplayedHp = value;
+            healthTextPending = true;
+            if (!Application.isPlaying || (isActiveAndEnabled && healthText.isActiveAndEnabled && healthCanvas && healthCanvas.isActiveAndEnabled))
+                ApplyPendingHealthText();
+        }
+
+        internal void ApplyPendingHealthText()
+        {
+            if (!healthTextPending) return;
+            healthTextPending = false;
+            // Active traffic owns the localized, rounded-up number until it retires.
+            if (vehicleLabelOwner && vehicleLabelOwner.Active && vehicleLabelOwner.healthNumber == healthText) return;
+            if (healthText.text != lastDisplayedHp) MaterText.Set(healthText, lastDisplayedHp);
         }
 
         private void ResetHeldProjectile()
@@ -398,9 +504,12 @@ namespace IndianOceanAssets.ShooterSurvival
             cratePose?.ResetCarry();
         }
 
+        private float EffectiveThrowDelay => boss != null && boss.LocksProjectile ? Mathf.Max(.8f,boss.telegraphSeconds) : throwReleaseDelay;
+
         private void BeginThrow()
         {
             hasThrown = true;
+            boss?.PrepareProjectile(GetPlayerAimPoint());
             if (UsesCrateMotion) cratePose.BeginWindup(throwReleaseDelay);
             if (eventController != null)
                 eventController.PlayAttackOnce();
@@ -411,7 +520,7 @@ namespace IndianOceanAssets.ShooterSurvival
                     0f);
             if (Application.isPlaying && !UsesCrateMotion)
             {
-                GetComponent<HighwayEnemyAnimation>()?.PrepareThrow(throwReleaseDelay);
+                GetComponent<HighwayEnemyAnimation>()?.PrepareThrow(EffectiveThrowDelay);
                 StartCoroutine(ReleaseProjectileAfterDelay());
             }
         }
@@ -476,9 +585,10 @@ namespace IndianOceanAssets.ShooterSurvival
                    enemyAnimator != null;
         }
 
-        private IEnumerator ReleaseProjectileAfterDelay()
+        private float remainingDelay;
+        private IEnumerator ReleaseProjectileAfterDelay(bool resume = false)
         {
-            float remainingDelay = Mathf.Max(0f, throwReleaseDelay);
+            if (!resume) remainingDelay = Mathf.Max(0f, EffectiveThrowDelay);
             while (remainingDelay > 0f)
             {
                 yield return null;
@@ -526,9 +636,12 @@ namespace IndianOceanAssets.ShooterSurvival
             // must not launch a large crate through the road surface.
             if (throwPoint == heldProjectile)
                 releasePosition.y = Mathf.Max(releasePosition.y, transform.position.y + .9f);
-            Vector3 throwDirection = stationaryThrow ? CalculateStationaryThrowDirection(AuthoredThrowDirection, releasePosition, GetPlayerAimPoint()) : CalculateThrowDirection(
+            Vector3 aimPoint=boss!=null&&boss.HasLockedProjectileAim?boss.LockedProjectileAim:GetPlayerAimPoint();
+            if(boss!=null&&boss.attackPattern==BossAttackPattern.TireGuard)
+            { releasePosition.y=transform.position.y+.65f; aimPoint.y=releasePosition.y; }
+            Vector3 throwDirection = stationaryThrow ? CalculateStationaryThrowDirection(AuthoredThrowDirection, releasePosition, aimPoint) : CalculateThrowDirection(
                 releasePosition,
-                GetPlayerAimPoint(),
+                aimPoint,
                 -releaseTransform.forward);
 
             GameAudioService.PlayAt(GameSound.Throw, releasePosition);
@@ -557,7 +670,8 @@ namespace IndianOceanAssets.ShooterSurvival
                 Physics.IgnoreCollision(projectileCollider, enemyCollider, true);
 
             var flight = projectile.GetComponent<SimpleProjectile>() ?? projectile.AddComponent<SimpleProjectile>();
-            flight.Launch(throwDirection, throwSpeed, _damage, 8f, transform);
+            flight.Launch(throwDirection, boss!=null&&boss.LocksProjectile?boss.projectileSpeed:throwSpeed, _damage, 8f, transform);
+            boss?.ProjectileReleased();
             flight.damageCause=UsesCrateMotion?PlayerDamageCause.Crate:GetComponent<EnemyGunAim>()!=null?PlayerDamageCause.GuardShot:PlayerDamageCause.EnemyProjectile;
             if (GameManager.S != null) GameManager.S.RegisterDestroyTarget(projectile);
             return true;
